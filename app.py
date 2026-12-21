@@ -14,11 +14,12 @@ from ctypes import wintypes
 
 sys.path.insert(0, r'C:\pylib')
 
-from PySide6.QtCore import QPointF, QTimer, Qt
+from PySide6.QtCore import QPointF, QTimer, Qt, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QCursor, QIcon, QPainter,
                            QPixmap)
-from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QMenu,
-                               QMessageBox, QSystemTrayIcon, QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QMenu, QMessageBox, QPushButton,
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from brain import (Brain, A_RUN, A_SIT, A_SLEEP, A_JUMP, A_FALL,
                    A_HANG, A_CLIMB, A_LOUNGE, A_EAT, A_WALK)
@@ -308,6 +309,92 @@ def launch_application(command):
     return subprocess.Popen(application_command_parts(command), close_fds=True)
 
 
+class LaunchBubble(QFrame):
+    """Интерактивное облачко запуска в стиле обычных реплик зверушки."""
+    accepted = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(370, 150)
+        self.setObjectName('launchBubble')
+        self._tail_x = self.width() / 2
+        self.setStyleSheet("""
+            QLabel { color: #3C281C; background: transparent; }
+            QLabel#launchQuestion { font: bold 10pt 'Segoe UI'; }
+            QLabel#launchError { color: #A13228; font: 9pt 'Segoe UI'; }
+            QLineEdit {
+                color: #3C281C; background: #FFFFFA;
+                border: 1px solid #A68C7B; border-radius: 5px;
+                padding: 4px 8px; font: 10pt 'Segoe UI';
+            }
+            QLineEdit:focus { border: 2px solid #7B5D49; }
+            QPushButton {
+                color: #3C281C; background: #F4E9D8;
+                border: 1px solid #7B5D49; border-radius: 5px;
+                padding: 4px 14px; font: 10pt 'Segoe UI'; min-width: 64px;
+            }
+            QPushButton:hover { background: #E9D7BD; }
+            QPushButton:pressed { background: #DCC5A5; }
+        """)
+        self.question = QLabel('Запустить приложение?')
+        self.question.setObjectName('launchQuestion')
+        self.input = QLineEdit()
+        self.input.setPlaceholderText('Имя или путь к приложению')
+        self.input.setClearButtonEnabled(True)
+        self.error_label = QLabel()
+        self.error_label.setObjectName('launchError')
+        self.error_label.hide()
+        ok = QPushButton('ОК')
+        cancel = QPushButton('Отмена')
+        ok.setDefault(True)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(ok)
+        buttons.addWidget(cancel)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 17)
+        layout.setSpacing(6)
+        layout.addWidget(self.question)
+        layout.addWidget(self.input)
+        layout.addWidget(self.error_label)
+        layout.addLayout(buttons)
+        ok.clicked.connect(self._accept)
+        self.input.returnPressed.connect(self._accept)
+        cancel.clicked.connect(self.cancelled.emit)
+
+    def _accept(self):
+        self.accepted.emit(self.input.text().strip())
+
+    def show_error(self, text):
+        self.error_label.setText(text)
+        self.error_label.show()
+        self.input.setFocus()
+
+    def clear_error(self):
+        self.error_label.clear()
+        self.error_label.hide()
+
+    def set_tail_x(self, x):
+        self._tail_x = max(18.0, min(float(x), self.width() - 18.0))
+        self.update()
+
+    def paintEvent(self, event):
+        from PySide6.QtCore import QRectF, QPointF
+        from PySide6.QtGui import QColor, QPen
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor(70, 45, 30), 2))
+        p.setBrush(QColor(255, 255, 250))
+        bottom = self.height() - 12.0
+        p.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0,
+                                 bottom - 1.0), 9, 9)
+        p.drawPolygon([QPointF(self._tail_x - 7.0, bottom - 1.0),
+                       QPointF(self._tail_x + 7.0, bottom - 1.0),
+                       QPointF(self._tail_x, self.height() - 2.0)])
+        p.end()
+
+
 # ---------- один экземпляр ----------
 k32 = ctypes.windll.kernel32
 k32.CreateMutexW.restype = ctypes.c_void_p   # полный 64-битный handle
@@ -389,6 +476,13 @@ class PetWindow(QWidget):
         self.progress = Progress(self.settings.get('progress'))
         self._tray = self._make_tray()
         self._load_pet(self.settings.get('pet', DEFAULT_PET))
+        # Вопрос и ввод команды — внутри облачка рядом со зверушкой,
+        # без отдельного модального диалога поверх рабочего стола.
+        self._launch_previous_hwnd = None
+        self._launch_bubble = LaunchBubble(self)
+        self._launch_bubble.accepted.connect(self._launch_application_from_bubble)
+        self._launch_bubble.cancelled.connect(self._close_launch_bubble)
+        self._launch_bubble.hide()
         self._progress_events(self.progress.on_new_day())
         self._progress_events(self.progress.on_pet_seen(
             self.settings['pet'], available_pets(), time.time()))
@@ -511,6 +605,17 @@ class PetWindow(QWidget):
         except Exception:
             return None
 
+    @staticmethod
+    def _foreground_hwnd():
+        """HWND активного приложения; 0, если Windows его не сообщила."""
+        try:
+            return int(user32.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+
+    def _is_foreground(self, hwnd):
+        return bool(hwnd) and self._foreground_hwnd() == int(hwnd)
+
     def _good_support(self, hwnd, rect):
         """Годится ли окно в опору для посадки.
 
@@ -546,28 +651,17 @@ class PetWindow(QWidget):
         return None
 
     def _landing_support(self, x, y):
-        """Окно-опора СТРОГО НИЖЕ точки (x, y): после переноса зверушка
-        всегда падает ВНИЗ (23.11, вторая итерация). Если отпустить её
-        НАД окном — она падает на его верхнюю кромку; если отпустить НА
-        ФОНЕ окна (точка отпускания ниже кромки) — она пролетает мимо и
-        падает на панель задач. Возвращает (hwnd, rect) самого верхнего
-        по z-order подходящего окна или None."""
-        found = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
-                                         wintypes.LPARAM)
+        """Единственная возможная посадка — верхняя кромка АКТИВНОГО окна.
 
-        def _cb(hwnd, lp):
-            try:
-                rect = self._edge_below(hwnd, x, y)
-                if rect:
-                    found.append((hwnd, rect))
-                    return False      # EnumWindows идёт в z-order: хватит
-            except Exception:
-                pass
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
-        return found[0] if found else None
+        Раньше EnumWindows находил и фоновые окна. Их кромка могла быть
+        полностью закрыта передним приложением: зверушка тогда «приземлялась»
+        на невидимую опору и оставалась висеть внутри окна на переднем плане.
+        Если активное окно начинается выше точки отпускания, скрытые опоры не
+        рассматриваются — зверушка падает на панель задач.
+        """
+        hwnd = self._foreground_hwnd()
+        rect = self._edge_below(hwnd, x, y) if hwnd else None
+        return (hwnd, rect) if rect else None
 
     def _begin_fall(self):
         """Падение (или короткий подскок вверх) к текущей опоре floor_y."""
@@ -636,21 +730,12 @@ class PetWindow(QWidget):
 
     # ---------- самостоятельное приключение на рамке окна ----------
     def _adventure_windows(self):
-        found = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
-                                         wintypes.LPARAM)
-
-        def _cb(hwnd, lp):
-            try:
-                rect = self._window_info(hwnd)
-                if rect and self._good_support(hwnd, rect):
-                    found.append((hwnd, rect))
-            except Exception:
-                pass
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
-        return found
+        """Только открытое неполноэкранное приложение на переднем плане."""
+        hwnd = self._foreground_hwnd()
+        rect = self._window_info(hwnd) if hwnd else None
+        if rect and self._good_support(hwnd, rect):
+            return [(hwnd, rect)]
+        return []
 
     def _adventure_target(self, hwnd, rect, edge):
         h = self.pet.base_h
@@ -688,13 +773,15 @@ class PetWindow(QWidget):
     def start_window_adventure(self, hwnd=None, edge=None):
         """Начать подход к обычному окну; False, если сейчас нельзя."""
         if self._adventure or self.dragging or self.game_active() or \
-                self.brain.tempo <= 0 or self._fall or not self.isVisible() or \
+                self._launch_bubble.isVisible() or self.brain.tempo <= 0 or \
+                self._fall or not self.isVisible() or \
                 self.brain.action not in (A_WALK, A_RUN, A_SIT):
             return False
         choices = []
         if hwnd is not None:
             rect = self._window_info(hwnd)
-            if rect and self._good_support(hwnd, rect):
+            if rect and self._is_foreground(hwnd) and \
+                    self._good_support(hwnd, rect):
                 choices = [(hwnd, rect)]
         else:
             choices = self._adventure_windows()
@@ -738,7 +825,8 @@ class PetWindow(QWidget):
     def _adventure_rect_ok(self):
         a = self._adventure
         rect = self._window_info(a['hwnd'])
-        if rect is None or not self._good_support(a['hwnd'], rect):
+        if rect is None or not self._is_foreground(a['hwnd']) or \
+                not self._good_support(a['hwnd'], rect):
             return False
         return max(abs(float(rect[i]) - a['rect'][i]) for i in range(4)) <= 3.0
 
@@ -1316,8 +1404,10 @@ class PetWindow(QWidget):
         self._handle_events()
         self._tick_game(dt)
         self._tick_adventure(dt)
+        self._position_launch_bubble()
         if self._adventure is None and not self.game_active() and \
                 not self.dragging and not self._fall and \
+                not self._launch_bubble.isVisible() and \
                 self.brain.action not in (A_SLEEP, 'grabbed', 'fall') and \
                 now >= self._next_adventure:
             if not self.start_window_adventure():
@@ -1391,8 +1481,9 @@ class PetWindow(QWidget):
             elif kind == 'zzz_start':
                 self._progress_events(self.progress.on_zzz(now))
             elif kind == 'phrase':
-                self.pet.say(self.pet.rng.choice(PHRASES))
-                self._progress_events(self.progress.on_phrase(now))
+                if not self._launch_bubble.isVisible():
+                    self.pet.say(self.pet.rng.choice(PHRASES))
+                    self._progress_events(self.progress.on_phrase(now))
         b.events.clear()
 
     def _update_hover(self, dt):
@@ -1408,7 +1499,10 @@ class PetWindow(QWidget):
     def _update_click_through(self):
         cur = cursor_pos()
         p = QPointF(cur.x(), cur.y())
-        over = self.pet.contains(p) or self._game_zone_contains(p)
+        launch_over = self._launch_bubble.isVisible() and \
+            self._launch_bubble.geometry().contains(
+                self.mapFromGlobal(p.toPoint()))
+        over = self.pet.contains(p) or self._game_zone_contains(p) or launch_over
         ct = not over
         if ct == self._click_through:
             return
@@ -1418,39 +1512,88 @@ class PetWindow(QWidget):
         _set_exstyle(self._hwnd, style)
 
     # ---------- мышь ----------
-    def _ask_launch_application(self):
-        """Небольшой модальный диалог запуска, общий для всех питомцев."""
-        dialog = QInputDialog(self)
-        dialog.setWindowTitle('Запустить приложение?')
-        dialog.setLabelText('Имя или путь к приложению:')
-        dialog.setTextEchoMode(QLineEdit.EchoMode.Normal)
-        dialog.setOkButtonText('ОК')
-        dialog.setCancelButtonText('Отмена')
-        dialog.setWindowFlags(dialog.windowFlags() |
-                              Qt.WindowType.WindowStaysOnTopHint)
-        dialog.resize(430, dialog.sizeHint().height())
-        if not dialog.exec():
+    def _position_launch_bubble(self):
+        """Держать облачко над текущей позой и внутри экрана."""
+        bubble = self._launch_bubble
+        if not bubble.isVisible():
             return
-        command = dialog.textValue().strip()
+        local_x = self.pet.pos.x() - self.geom.left()
+        local_y = self.pet.pos.y() - self.geom.top()
+        x = max(8.0, min(local_x - bubble.width() / 2,
+                         self.width() - bubble.width() - 8.0))
+        y = local_y - self.pet.top_clearance() - bubble.height() - 10.0
+        if y < 6.0:
+            y = local_y + 10.0
+        y = max(6.0, min(y, self.height() - bubble.height() - 8.0))
+        bubble.move(int(x), int(y))
+        bubble.set_tail_x(local_x - x)
+
+    def _ask_launch_application(self, previous_hwnd=None):
+        """Показать немодальное облачко запуска для любой зверушки."""
+        bubble = self._launch_bubble
+        if bubble.isVisible():
+            bubble.input.setFocus()
+            return
+        if self._adventure is not None:
+            self._cancel_adventure(True)
+        foreground = previous_hwnd or self._foreground_hwnd()
+        self._launch_previous_hwnd = foreground \
+            if foreground and foreground != self._hwnd else self._support
+        self.pet.bubble_left = 0.0
+        bubble.clear_error()
+        self._position_launch_bubble()
+        bubble.show()
+        self._position_launch_bubble()
+        bubble.raise_()
+        # Пока облачко открыто, его поле и кнопки не должны становиться
+        # «сквозными» для мыши вместе с прозрачным полноэкранным окном.
+        if self._click_through:
+            self._click_through = False
+            _set_exstyle(self._hwnd, _exstyle(self._hwnd) & ~WS_EX_TRANSPARENT)
+        self.activateWindow()
+        bubble.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self.update()
+
+    def _close_launch_bubble(self):
+        """Скрыть облачко и вернуть фокус приложению, если он у зверушки."""
+        bubble = self._launch_bubble
+        if not bubble.isVisible():
+            return
+        bubble.hide()
+        bubble.input.clear()
+        bubble.clear_error()
+        previous = self._launch_previous_hwnd
+        self._launch_previous_hwnd = None
+        try:
+            if previous and previous != self._hwnd and \
+                    self._foreground_hwnd() == self._hwnd and \
+                    user32.IsWindow(previous) and user32.IsWindowVisible(previous):
+                user32.SetForegroundWindow(previous)
+        except Exception:
+            pass
+        self._update_click_through()
+        self.update()
+
+    def _launch_application_from_bubble(self, command):
+        """Запустить команду, оставляя ошибку в том же облачке."""
         if not command:
+            self._launch_bubble.show_error('Введите имя или путь к приложению.')
             return
         try:
             launch_application(command)
-        except (OSError, ValueError) as exc:
-            box = QMessageBox(QMessageBox.Icon.Warning, 'Не удалось запустить',
-                              'Проверьте имя или путь к приложению.\n\n%s' % exc,
-                              QMessageBox.StandardButton.Ok, self)
-            box.setWindowFlags(box.windowFlags() |
-                               Qt.WindowType.WindowStaysOnTopHint)
-            box.exec()
+        except (OSError, ValueError):
+            self._launch_bubble.show_error(
+                'Не удалось запустить. Проверьте имя или путь.')
             return
+        self._close_launch_bubble()
         self.pet.say('Запускаю!', 1.5)
 
     def _show_pet_context_menu(self, global_pos):
+        foreground = self._foreground_hwnd()
         menu = QMenu(self)
         launch = menu.addAction('Запустить приложение?')
         if menu.exec(global_pos) == launch:
-            self._ask_launch_application()
+            self._ask_launch_application(foreground)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.RightButton:

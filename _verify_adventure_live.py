@@ -66,10 +66,32 @@ class LiveCheck:
         self.dummy = app_module.launch_application(command)
         QTimer.singleShot(1800, self.start_side)
 
+    def activate_dummy(self):
+        """Дать тестовому окну фокус, при необходимости настоящим кликом."""
+        user32 = ctypes.windll.user32
+        rect = self.win._window_info(self.hwnd)
+        user32.ShowWindow(self.hwnd, 9)
+        user32.BringWindowToTop(self.hwnd)
+        user32.SetForegroundWindow(self.hwnd)
+        QApplication.processEvents()
+        if self.win._is_foreground(self.hwnd) or not rect:
+            return
+        old = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(old))
+        user32.SetCursorPos(int((rect[0] + rect[2]) / 2), int(rect[1] + 14))
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+        user32.SetCursorPos(old.x, old.y)
+        QApplication.processEvents()
+
     def start_side(self):
         self.hwnd = self.find_dummy()
         if not self.hwnd:
             self.finish(False, 'dummy window not found')
+            return
+        self.activate_dummy()
+        if not self.win._is_foreground(self.hwnd):
+            self.finish(False, 'dummy window is not foreground')
             return
         rect = self.win._window_info(self.hwnd)
         print('target', self.hwnd, rect, flush=True)
@@ -83,6 +105,7 @@ class LiveCheck:
         self.timer.start(40)
 
     def start_bottom(self):
+        self.activate_dummy()
         self.win._support = None
         self.win._walk_x = None
         self.win._fall = None
@@ -151,6 +174,16 @@ class LiveCheck:
                                 (moved, dx, frame_dx, dy, frame_dy))
                     return
                 print('window move attachment OK', flush=True)
+                candidates = self.win._adventure_windows()
+                if candidates != [(self.hwnd, after)]:
+                    self.finish(False, 'foreground target filter failed: ' + repr(candidates))
+                    return
+                inside_x = (after[0] + after[2]) / 2
+                inside_y = after[1] + (after[3] - after[1]) / 2
+                if self.win._landing_support(inside_x, inside_y) is not None:
+                    self.finish(False, 'drop inside foreground window found a hidden support')
+                    return
+                print('foreground-only landing OK', flush=True)
                 self.start_bottom()
             elif self.mode == 'bottom' and not self.bottom_finished:
                 if 'hang' not in self.seen:

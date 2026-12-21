@@ -198,6 +198,7 @@ win = PetWindow()
 (_app_mod.autostart_set, _app_mod.autostart_enabled,
  _app_mod.autostart_command_current) = _ORIG_AS
 win.show()
+win._foreground_hwnd = lambda: 777
 pet = win.pet
 cx, cy = pet.pos.x(), pet.pos.y() - pet.base_h / 2
 

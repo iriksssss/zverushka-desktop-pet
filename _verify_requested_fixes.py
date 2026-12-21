@@ -26,6 +26,8 @@ app_module.autostart_enabled = lambda *a, **k: True
 app_module.autostart_command_current = lambda *a, **k: ''
 win = PetWindow()
 win.show()
+foreground = {'hwnd': 777}
+win._foreground_hwnd = lambda: foreground['hwnd']
 fails = []
 
 
@@ -71,6 +73,38 @@ win._check_support()
 check('развёрнутая опора отвязывает зверушку', win._support is None and
       win._support_rect is None)
 
+print('== Только активное окно: прыжок и посадка ==')
+front_rect = (300.0, top, 900.0, top + 400.0)
+back_rect = (250.0, top + 220.0, 850.0, top + 620.0)
+rects = {111: front_rect, 222: back_rect}
+win._window_info = lambda hwnd: rects.get(hwnd)
+foreground['hwnd'] = 111
+check('в самостоятельный прыжок доступно только переднее окно',
+      win._adventure_windows() == [(111, front_rect)])
+win._fall = None
+win.dragging = False
+win._game_kind = None
+win.brain.tempo = 1.0
+win.brain.do(A_SIT, 99.0, force=True)
+win.floor_y = float(win._taskbar_top())
+win.pet.pos = QPointF(500, win.floor_y)
+check('явно переданное фоновое окно отклонено',
+      not win.start_window_adventure(222, 'side'))
+check('переднее окно разрешено для приключения',
+      win.start_window_adventure(111, 'side'))
+check('пока окно активно, маршрут продолжается', win._adventure_rect_ok())
+foreground['hwnd'] = 222
+check('смена переднего окна отменяет маршрут', not win._adventure_rect_ok())
+win._cancel_adventure(False)
+foreground['hwnd'] = 111
+# Переднее окно начинается ВЫШЕ точки отпускания, а фоновое — НИЖЕ.
+# Старая реализация выбирала скрытую кромку back_rect и оставляла питомца
+# висеть внутри переднего приложения.
+check('скрытая кромка фонового окна не становится полом',
+      win._landing_support(500.0, top + 100.0) is None)
+check('можно сесть на видимую кромку переднего окна',
+      win._landing_support(500.0, top - 80.0) == (111, front_rect))
+
 print('== Команда запуска приложения ==')
 parts = application_command_parts(
     r'"C:\Program Files\Zverushka\tool.exe" --title "two words"')
@@ -83,6 +117,49 @@ with patch('app.subprocess.Popen') as popen:
           popen.call_count == 1 and
           popen.call_args.args[0] == ['notepad.exe', 'two words.txt'] and
           popen.call_args.kwargs.get('close_fds') is True)
+
+print('== Запуск приложения в облачке ==')
+check('отдельный QInputDialog больше не используется',
+      not hasattr(app_module, 'QInputDialog'))
+with patch('app.launch_application') as launcher:
+    win._ask_launch_application(111)
+    QApplication.processEvents()
+    bubble = win._launch_bubble
+    check('вопрос и поле ввода находятся в одном облачке',
+          bubble.isVisible() and bubble.parent() is win and
+          bubble.question.text() == 'Запустить приложение?' and
+          bubble.input.parent() is bubble)
+    bubble.input.setText('notepad.exe')
+    bubble._accept()
+    check('ОК в облачке запускает приложение и скрывает облачко',
+          launcher.call_count == 1 and
+          launcher.call_args.args[0] == 'notepad.exe' and
+          not bubble.isVisible() and win.pet.bubble_text == 'Запускаю!')
+
+win._ask_launch_application(111)
+win._launch_application_from_bubble('')
+check('пустая команда не закрывает облачко и показывает подсказку',
+      win._launch_bubble.isVisible() and
+      win._launch_bubble.error_label.isVisible() and
+      'Введите' in win._launch_bubble.error_label.text())
+win._close_launch_bubble()
+with patch('app.launch_application', side_effect=OSError('not found')):
+    win._ask_launch_application(111)
+    win._launch_bubble.input.setText('missing-app.exe')
+    win._launch_bubble._accept()
+    check('ошибка запуска показана в том же облачке',
+          win._launch_bubble.isVisible() and
+          win._launch_bubble.error_label.isVisible() and
+          'Проверьте' in win._launch_bubble.error_label.text())
+point = win._launch_bubble.mapToGlobal(
+    win._launch_bubble.input.geometry().center())
+with patch('app.cursor_pos', return_value=point), \
+        patch.object(win.pet, 'contains', return_value=False):
+    win._click_through = True
+    win._update_click_through()
+    check('поле в облачке доступно для мыши, не click-through',
+          not win._click_through)
+win._close_launch_bubble()
 
 print('== ПКМ по каждому питомцу ==')
 for pet_name in available_pets():
@@ -98,6 +175,11 @@ for pet_name in available_pets():
     win.mousePressEvent(event)
     check('ПКМ открывает меню: ' + pet_name,
           len(calls) == 1 and not win.dragging)
+    win._ask_launch_application(111)
+    check('общее облачко запуска доступно: ' + pet_name,
+          win._launch_bubble.isVisible() and
+          win._launch_bubble.question.text() == 'Запустить приложение?')
+    win._close_launch_bubble()
 
 print('== Печенька: в лапках, ко рту, исчезает ==')
 for pet_name in available_pets():
@@ -153,6 +235,7 @@ for pet_name in available_pets():
     rect = (300.0, win.geom.top() + win.pet.top_clearance() + 30.0,
             900.0, win.geom.bottom() - 250.0)
     win._window_info = lambda hwnd: rect if hwnd == 777 else None
+    foreground['hwnd'] = 777
     started = win.start_window_adventure(777, 'side')
     seen = set()
     celebrate_jump = False
