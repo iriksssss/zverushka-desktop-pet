@@ -384,8 +384,8 @@ for _ in range(600):
         break
     seen.add(win._adventure['phase'])
     win._tick_adventure(0.05)
-check('полный сценарий: подход/прыжок/вис/подъём/отдых/еда',
-      seen == {'approach', 'jump', 'hang', 'climb', 'lounge', 'eat'}, str(seen))
+check('полный сценарий: подход/прыжок/вис/подъём/радость/еда',
+      seen == {'approach', 'jump', 'hang', 'climb', 'celebrate', 'eat'}, str(seen))
 check('сценарий завершился без зависания', win._adventure is None)
 check('после еды зверушка наверху окна',
       win._support == 777 and win.floor_y == rect[1] and

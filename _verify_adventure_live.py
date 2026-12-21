@@ -22,6 +22,10 @@ class LiveCheck:
     def __init__(self):
         self.temp = tempfile.TemporaryDirectory()
         app_module.SETTINGS_PATH = os.path.join(self.temp.name, 'settings.json')
+        # Живой тест не должен переписывать реальную автозагрузку пользователя.
+        app_module.autostart_set = lambda *a, **k: None
+        app_module.autostart_enabled = lambda *a, **k: True
+        app_module.autostart_command_current = lambda *a, **k: ''
         self.app = QApplication([])
         self.app.setQuitOnLastWindowClosed(False)
         self.win = app_module.PetWindow()
@@ -55,8 +59,11 @@ class LiveCheck:
         return found[0] if found else None
 
     def start(self):
-        self.dummy = subprocess.Popen([
-            sys.executable, os.path.join(app_module.HERE, '_dummy_win.py')])
+        # Проверяем тот же launcher, который вызывается из меню ПКМ:
+        # полный путь к Python и путь к скрипту передаются в кавычках.
+        command = '"%s" "%s"' % (
+            sys.executable, os.path.join(app_module.HERE, '_dummy_win.py'))
+        self.dummy = app_module.launch_application(command)
         QTimer.singleShot(1800, self.start_side)
 
     def start_side(self):
@@ -114,12 +121,12 @@ class LiveCheck:
             if a:
                 phase = a['phase']
                 self.seen.add(phase)
-                if phase in ('jump', 'hang', 'climb', 'lounge', 'eat'):
+                if phase in ('jump', 'hang', 'climb', 'celebrate', 'eat'):
                     self.shot(phase)
                 self.win._tick_adventure(0.05)
                 return
             if self.mode == 'side':
-                expected = {'approach', 'jump', 'hang', 'climb', 'lounge', 'eat'}
+                expected = {'approach', 'jump', 'hang', 'climb', 'celebrate', 'eat'}
                 if not expected <= self.seen:
                     self.finish(False, 'side phases missing: ' + repr(self.seen))
                     return
@@ -127,6 +134,23 @@ class LiveCheck:
                     self.finish(False, 'side scenario did not finish on window')
                     return
                 print('side OK', flush=True)
+                self.win.brain.do('sit', 99.0, force=True)  # исключить свой шаг
+                before = self.win._window_info(self.hwnd)
+                pet_x, pet_y = self.win.pet.pos.x(), self.win.pet.pos.y()
+                moved = ctypes.windll.user32.SetWindowPos(
+                    self.hwnd, None, int(before[0] + 60), int(before[1] + 40),
+                    0, 0, 0x0001 | 0x0004 | 0x0010)
+                QApplication.processEvents()
+                self.win._check_support()
+                after = self.win._window_info(self.hwnd)
+                dx, dy = self.win.pet.pos.x() - pet_x, self.win.pet.pos.y() - pet_y
+                frame_dx, frame_dy = after[0] - before[0], after[1] - before[1]
+                if not moved or abs(dx - frame_dx) > 2 or abs(dy - frame_dy) > 2 or \
+                        self.win._support != self.hwnd:
+                    self.finish(False, 'window attachment failed: move=%s dx=%s/%s dy=%s/%s' %
+                                (moved, dx, frame_dx, dy, frame_dy))
+                    return
+                print('window move attachment OK', flush=True)
                 self.start_bottom()
             elif self.mode == 'bottom' and not self.bottom_finished:
                 if 'hang' not in self.seen:

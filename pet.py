@@ -47,6 +47,7 @@ class Pet:
         self.blink_total = 0.0
         self.blink_double = False
         self.adventure_pose = None
+        self.eat_progress = None          # 0..1: печенька в лапах -> съедена
         self.particles = []
         self.zzz_timer = 0.0
         self.speed = 60.0               # px/сек хода (базово)
@@ -198,6 +199,7 @@ class Pet:
         self.blink_double = False
         self.blink_in = self.rng.uniform(2.0, 6.0)
         self.adventure_pose = None
+        self.eat_progress = None
 
     def _anim_speed(self):
         a = self.brain.action
@@ -290,9 +292,26 @@ class Pet:
             sheet = S.ADVENTURE['hang_bottom' if self.adventure_pose == 'bottom'
                                 else 'hang_side']
             return sheet, n % len(sheet)
-        if a in ('climb', 'lounge', 'eat'):
+        if a in ('climb', 'lounge'):
             sheet = S.ADVENTURE[a]
             return sheet, n % len(sheet)
+        if a == 'eat':
+            sheet = S.ADVENTURE['eat']
+            if self.eat_progress is None:
+                return sheet, n % len(sheet)
+            # Одна направленная последовательность вместо бесконечного
+            # чередования: взять, ДЕРЖАТЬ в лапках (фронтальные adv_eat_1/2),
+            # поднести ко рту и съесть.
+            t = max(0.0, min(1.0, self.eat_progress))
+            if t < 0.12:
+                idx = 0
+            elif t < 0.62:
+                idx = min(1, len(sheet) - 1)
+            elif t < 0.80:
+                idx = min(2, len(sheet) - 1)
+            else:
+                idx = len(sheet) - 1
+            return sheet, idx
         if a in S.REACT:  # jump / crouch / stretch / grabbed
             sheet = S.REACT[a]
             return sheet, n % len(sheet)
@@ -322,6 +341,32 @@ class Pet:
         return bool(self.bubble_text) and self.bubble_left > 0
 
     # ---------- отрисовка ----------
+    def _cookie_pose(self, floor_line):
+        """Позиция/размер/прозрачность печеньки во время одной трапезы.
+
+        До 62% действия печенька лежит между передними лапками; затем
+        подносится ко рту, уменьшается и исчезает. Никакого циклического
+        появления новой печеньки на каждом кадре анимации нет.
+        """
+        if self.eat_progress is None:
+            return None
+        t = max(0.0, min(1.0, self.eat_progress))
+        if t >= 0.97:
+            return None
+        lift = max(0.0, min(1.0, (t - 0.62) / 0.24))
+        lift = lift * lift * (3.0 - 2.0 * lift)  # smoothstep
+        direction = self.brain.direction
+        hold_x = self.pos.x() + direction * self.base_h * 0.12
+        mouth_x = self.pos.x() + direction * self.base_h * 0.31
+        hold_y = floor_line - self.base_h * (0.38 + 0.012 * math.sin(t * 8 * math.pi))
+        mouth_y = floor_line - self.base_h * 0.68
+        x = hold_x + (mouth_x - hold_x) * lift
+        y = hold_y + (mouth_y - hold_y) * lift
+        shrink = max(0.0, min(1.0, (t - 0.80) / 0.17))
+        size = self.base_h * (0.23 - 0.11 * shrink)
+        alpha = 1.0 - shrink
+        return x, y, size, alpha
+
     def paint(self, painter):
         if self.sprites is None:
             return
@@ -374,8 +419,13 @@ class Pet:
             painter.drawImage(int(-cx_off), int(-body_h - pad_bottom), img)
             painter.restore()
         elif a in ('hang', 'climb') and self.adventure_pose != 'bottom':
-            sway = (-3.0 if a == 'climb' else 1.5) * b.direction + \
-                math.sin(self.body_frame * 1.4) * (2.0 if a == 'climb' else 1.0)
+            scramble = a == 'climb' and self.sprites.pet in ('cat', 'terrier')
+            # Кот и собака карабкаются БОКОМ: обычный цикл лап повёрнут
+            # к стене, корпус покачивается от перебирания. Раньше оба
+            # использовали узкую фронтальную «висячую» позу почти без хода.
+            tilt = -62.0 if scramble else (-3.0 if a == 'climb' else 1.5)
+            sway = tilt * b.direction + math.sin(self.body_frame * 1.4) * \
+                (4.0 if scramble else (2.0 if a == 'climb' else 1.0))
             painter.save()
             painter.translate(self.pos.x(), floor_line)
             painter.rotate(sway)
@@ -389,16 +439,16 @@ class Pet:
             by = int(floor_line - body_h - pad_bottom)
             painter.drawImage(bx, by, img)
 
-        if a == 'eat' and self.sprites.has(self.sprites.PART['cookie']):
-            phase = int(self.body_frame) % 4
-            size = self.base_h * (0.24 if phase < 3 else 0.18)
+        cookie_pose = self._cookie_pose(floor_line) if a == 'eat' else None
+        if cookie_pose and self.sprites.has(self.sprites.PART['cookie']):
+            cx, cy, size, alpha = cookie_pose
             cookie = get(self.sprites.pet, self.sprites.PART['cookie'],
                          int(size), False)
-            cx = self.pos.x() + b.direction * self.base_h * 0.34
-            cy = floor_line - self.base_h * (0.48 + 0.06 * math.sin(
-                self.body_frame * math.pi))
+            painter.save()
+            painter.setOpacity(alpha)
             painter.drawImage(int(cx - cookie.width() / 2),
                               int(cy - cookie.height() / 2), cookie)
+            painter.restore()
 
         # частицы (с затуханием через opacity)
         painter.save()

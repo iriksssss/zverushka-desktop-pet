@@ -139,8 +139,11 @@ for pet in ('hamster', 'terrier', 'cat'):
         b.action = action
         p.adventure_pose = pose
         sheet, idx = p._pick_sheet()
-        check(f'{pet}: {action}/{pose} выбирает свой кадр',
-              sheet[idx].startswith('adv_'), sheet[idx])
+        adventure_key = ('hang_bottom' if pose == 'bottom' else 'hang_side') \
+            if action == 'hang' else action
+        expected_sheet = p.sprites.ADVENTURE[adventure_key]
+        check(f'{pet}: {action}/{pose} выбирает кадр своего действия',
+              sheet == expected_sheet and sheet[idx] in expected_sheet, sheet[idx])
     p.adventure_pose = None
     check(f'{pet}: производная поза наследует размер',
           p._pose_scale('adv_climb_0') == p._pose_scale('react_02'))

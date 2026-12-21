@@ -2,6 +2,8 @@
 """Зверушка на рабочем столе: прозрачное окно + win32 click-through."""
 import json
 import os
+import shlex
+import subprocess
 import sys
 import time
 
@@ -15,8 +17,8 @@ sys.path.insert(0, r'C:\pylib')
 from PySide6.QtCore import QPointF, QTimer, Qt
 from PySide6.QtGui import (QAction, QActionGroup, QCursor, QIcon, QPainter,
                            QPixmap)
-from PySide6.QtWidgets import (QApplication, QMenu, QMessageBox,
-                               QSystemTrayIcon, QWidget)
+from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QMenu,
+                               QMessageBox, QSystemTrayIcon, QWidget)
 
 from brain import (Brain, A_RUN, A_SIT, A_SLEEP, A_JUMP, A_FALL,
                    A_HANG, A_CLIMB, A_LOUNGE, A_EAT, A_WALK)
@@ -232,11 +234,12 @@ HINTS_TEXT = (
     '• Навести курсор на 3 секунды — умиляется, сердечки\n'
     '• Перетащить мышью — висит «в руке»; отпустить над окном —\n'
     '  сядет на его кромку, над столом — вернётся на панель задач\n'
+    '• ПКМ по зверушке — «Запустить приложение?» с полем команды\n'
     '• Без внимания: через ~4 минуты засыпает на подушке,\n'
     '  через 10 минут — скучает\n'
     '• Примерно раз в час — облачко с тёплой фразой\n'
-    '• Иногда прыгает на обычное окно: висит, карабкается,\n'
-    '  отдыхает наверху и ест печеньку\n'
+    '• Иногда прыгает на маленькое обычное окно: висит, карабкается,\n'
+    '  радостно подпрыгивает наверху и ест печеньку из лапок\n'
     '• Игры — в меню «Игры»: догонялки, лакомства, пузырьки\n'
     '• Прогресс, уровни и ачивки — в меню «Прогресс»'
 )
@@ -267,6 +270,42 @@ def set_topmost(hwnd, on=True):
 def cursor_pos():
     g = QCursor.pos()
     return g
+
+
+def application_command_parts(command):
+    """Разобрать команду Windows, сохранив пробелы в кавычках.
+
+    shlex в не-POSIX режиме не съедает обратные слэши в путях Windows;
+    внешние кавычки затем убираем, а Popen сам правильно экранирует
+    аргументы при обратной сборке командной строки CreateProcess.
+    """
+    command = str(command).strip()
+    if not command:
+        raise ValueError('Пустая команда')
+    if os.path.isfile(command):
+        return [command]
+    try:
+        raw = shlex.split(command, posix=False)
+    except ValueError as exc:
+        raise ValueError('Проверьте кавычки в команде') from exc
+    parts = []
+    for part in raw:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+            part = part[1:-1]
+        parts.append(part)
+    if not parts or not parts[0].strip():
+        raise ValueError('Не указано приложение')
+    return parts
+
+
+def launch_application(command):
+    """Запустить приложение без блокировки цикла зверушки.
+
+    Popen использует обычный Windows CreateProcess: работают имена из PATH
+    (notepad.exe), полные пути в кавычках и аргументы командной строки.
+    Ошибка «файл не найден» возвращается вызывающему коду для сообщения.
+    """
+    return subprocess.Popen(application_command_parts(command), close_fds=True)
 
 
 # ---------- один экземпляр ----------
@@ -329,6 +368,7 @@ class PetWindow(QWidget):
         # опора под зверушкой: None = панель задач/уровень, иначе hwnd окна,
         # на чьей верхней кромке она стоит; _walk_x — границы прогулки
         self._support = None
+        self._support_rect = None        # последняя рамка окна для слежения
         self._walk_x = None               # None = весь экран
         self._fall = None                 # {'vy': float} во время падения
         # мини-игры: вид активной игры, её конец и счёт, кулдауны по видам
@@ -401,6 +441,20 @@ class PetWindow(QWidget):
                 return top
         return self.geom.bottom() - 4
 
+    def _clear_support(self):
+        """Отвязать зверушку от окна-опоры."""
+        self._support = None
+        self._support_rect = None
+        self._walk_x = None
+
+    def _attach_support(self, hwnd, rect):
+        """Запомнить опору и исходную рамку для последующего слежения."""
+        rect = tuple(map(float, rect))
+        self._support = hwnd
+        self._support_rect = rect
+        self._walk_x = (rect[0], rect[2])
+        self.floor_y = rect[1]
+
     def go_to_taskbar(self):
         """Вернуть зверушку на панель задач (пункт меню трея)."""
         had_adventure = self._adventure is not None
@@ -408,8 +462,7 @@ class PetWindow(QWidget):
         y = self._taskbar_top()
         if abs(self.floor_y - y) < 2 and not had_adventure:
             return  # уже там
-        self._support = None
-        self._walk_x = None
+        self._clear_support()
         self._fall = None
         self.floor_y = y
         self.pet.pos.setY(y)
@@ -463,13 +516,23 @@ class PetWindow(QWidget):
 
         НЕ годится: ① развёрнутое на весь экран (IsZoomed) — его верхняя
         кромка совпадает с верхом экрана, и зверушка оказалась бы ЗА
-        экраном («пропадает», баг 23.11); ② окно, чья кромка настолько
-        близко к верху экрана, что фигурка над ней не помещается."""
+        экраном («пропадает», баг 23.11); ② почти полноэкранное окно без
+        системного флага maximized (так делают некоторые borderless-приложения);
+        ③ окно, чья кромка настолько близко к верху экрана, что фигурка
+        над ней не помещается."""
         try:
             if user32.IsZoomed(hwnd):
                 return False
         except Exception:
             pass
+        width, height = rect[2] - rect[0], rect[3] - rect[1]
+        # Только маленькие оконные приложения: широкие/высокие окна на
+        # весь рабочий стол исключаем по ФАКТИЧЕСКОЙ геометрии, а не только
+        # по IsZoomed. Порог 90% отсекает и borderless fullscreen, у которого
+        # системный флаг развёртывания может быть снят.
+        if width >= self.geom.width() * 0.90 or \
+                height >= self.geom.height() * 0.90:
+            return False
         return rect[1] >= self.geom.top() + self.pet.top_clearance()
 
     def _edge_below(self, hwnd, x, y):
@@ -547,23 +610,29 @@ class PetWindow(QWidget):
         self.update()
 
     def _check_support(self):
-        """Слежение за окном-опорой: закрыли/свернули/развернули на весь
-        экран — падаем на панель задач; окно сдвинули — «пол» следует
-        за его верхней кромкой."""
+        """Удерживать зверушку на окне-опоре при каждом его перемещении.
+
+        Сдвиг рамки целиком переносится в позицию фигурки: она едет вместе
+        с окном по X и Y, а не падает и не остаётся в воздухе. Проверка
+        вызывается на каждом тике, поэтому привязка не отстаёт от мыши.
+        """
         rect = self._window_info(self._support)
         if rect is None or not self._good_support(self._support, rect):
-            self._support = None
-            self._walk_x = None
+            self._clear_support()
             self.floor_y = float(self._taskbar_top())
             self._begin_fall()
             return
-        self._walk_x = (float(rect[0]), float(rect[2]))
-        if abs(rect[1] - self.floor_y) > 8:
-            self.floor_y = float(rect[1])
-            self._begin_fall()
-        elif abs(rect[1] - self.floor_y) > 2:
-            self.floor_y = float(rect[1])
-            self.pet.pos.setY(self.floor_y)
+        rect = tuple(map(float, rect))
+        previous = self._support_rect
+        if previous is not None:
+            dx = rect[0] - previous[0]
+            dy = rect[1] - previous[1]
+            if dx or dy:
+                self.pet.pos.setX(self.pet.pos.x() + dx)
+                self.pet.pos.setY(self.pet.pos.y() + dy)
+        self._support_rect = rect
+        self._walk_x = (rect[0], rect[2])
+        self.floor_y = rect[1]
 
     # ---------- самостоятельное приключение на рамке окна ----------
     def _adventure_windows(self):
@@ -637,10 +706,10 @@ class PetWindow(QWidget):
                 target = self._adventure_target(wh, rect, ed)
                 if target is None:
                     continue
-                self._support = None
-                self._walk_x = None
+                self._clear_support()
                 self._adventure = target
                 self.pet.adventure_pose = None
+                self.pet.eat_progress = None
                 self.brain.direction = 1 if target['approach_x'] >= self.pet.pos.x() else -1
                 self.brain.set_face('happy', 3.0)
                 self.brain.do(A_RUN, 9999, force=True)
@@ -655,13 +724,13 @@ class PetWindow(QWidget):
             return
         self._adventure = None
         self.pet.adventure_pose = None
+        self.pet.eat_progress = None
         self._next_adventure = time.time() + self.pet.rng.uniform(120.0, 240.0)
         if not fall and self.brain.action in (A_HANG, A_CLIMB, A_LOUNGE, A_EAT):
             self.brain.do(A_SIT, 4.0, force=True)
             self.brain.set_face('normal', 0.1, force=True)
         if fall:
-            self._support = None
-            self._walk_x = None
+            self._clear_support()
             self.floor_y = float(self._taskbar_top())
             self._begin_fall()
         self.update()
@@ -691,10 +760,9 @@ class PetWindow(QWidget):
     def _finish_adventure(self):
         a = self._adventure
         rect = a['rect']
-        self._support = a['hwnd']
-        self._walk_x = (rect[0], rect[2])
-        self.floor_y = rect[1]
+        self._attach_support(a['hwnd'], rect)
         self.pet.pos.setY(rect[1])
+        self.pet.eat_progress = None
         self.pet.adventure_pose = None
         self._adventure = None
         self._next_adventure = time.time() + self.pet.rng.uniform(120.0, 240.0)
@@ -779,22 +847,33 @@ class PetWindow(QWidget):
                 self.pet.pos.setX(x)
                 self.pet.pos.setY(rect[1])
                 self.pet.adventure_pose = 'top'
-                a['phase'] = 'lounge'
+                a['phase'] = 'celebrate'
                 a['t'] = 0.0
-                self.brain.do(A_LOUNGE, 9999, force=True)
-                self.brain.set_face('content', 3.0, force=True)
+                a['duration'] = 1.15
+                a['arc'] = min(self.pet.base_h * 0.42, max(0.0,
+                    rect[1] - self.geom.top() - self.pet.top_clearance()))
+                self.brain.do(A_JUMP, 9999, force=True)
+                self.brain.set_face('happy', 2.0, force=True)
                 self.pet.body_frame = 0.0
+                self.pet.burst('jump')
             return
-        if phase == 'lounge' and a['t'] >= 3.0:
-            a['phase'] = 'eat'
-            a['t'] = 0.0
-            self.brain.do(A_EAT, 9999, force=True)
-            self.brain.set_face('happy', 4.2, force=True)
-            self.pet.body_frame = 0.0
-            self.pet.say('Лакомство за тяжёлый подъём!', 2.8)
+        if phase == 'celebrate':
+            u = min(1.0, a['t'] / a['duration'])
+            self.pet.pos.setY(a['rect'][1] - math.sin(math.pi * u) * a['arc'])
+            if u >= 1.0:
+                self.pet.pos.setY(a['rect'][1])
+                a['phase'] = 'eat'
+                a['t'] = 0.0
+                self.pet.eat_progress = 0.0
+                self.brain.do(A_EAT, 9999, force=True)
+                self.brain.set_face('happy', 4.2, force=True)
+                self.pet.body_frame = 0.0
+                self.pet.say('Лакомство за тяжёлый подъём!', 2.8)
             return
-        if phase == 'eat' and a['t'] >= 4.2:
-            self._finish_adventure()
+        if phase == 'eat':
+            self.pet.eat_progress = min(1.0, a['t'] / 4.2)
+            if a['t'] >= 4.2:
+                self._finish_adventure()
 
     def _load_pet(self, pet):
         """Привязать спрайты питомца (папка assets/sprites/<pet>)."""
@@ -949,8 +1028,7 @@ class PetWindow(QWidget):
         self._fall = None               # игра прерывает падение
         if kind == 'tag':
             # догонялки — бег по ВСЕМУ экрану: оконная опора снимается
-            self._support = None
-            self._walk_x = None
+            self._clear_support()
         self.brain.set_face('happy', 3.0)
         if kind == 'tag':
             self.brain.do(A_RUN, g['secs'] + 5.0, force=True)
@@ -1223,6 +1301,9 @@ class PetWindow(QWidget):
         # обычное горизонтальное move() и «пол» не применяем
         tag_2d = self.game_active() and self._game_kind == 'tag'
         adventure = self._adventure is not None
+        if self._support and not self.dragging and not self._fall and \
+                not tag_2d and not adventure:
+            self._check_support()
         if not tag_2d and not adventure:
             self.pet.move(dt)
         floor = self.pet.pos.y() if (self.dragging or tag_2d or self._fall or
@@ -1242,10 +1323,6 @@ class PetWindow(QWidget):
             if not self.start_window_adventure():
                 self._next_adventure = now + 20.0
         self._update_hover(dt)
-        # опора-окно жива и на месте? (проверка ~раз в 1.2 с)
-        if self._support and self._tick_n % 40 == 0 and not self.dragging \
-                and not self._fall and not tag_2d:
-            self._check_support()
         self._update_click_through()
         # прогресс: пройденный путь + аптайм/фокус-бонус
         if self.pet.px_walked > 0:
@@ -1341,7 +1418,47 @@ class PetWindow(QWidget):
         _set_exstyle(self._hwnd, style)
 
     # ---------- мышь ----------
+    def _ask_launch_application(self):
+        """Небольшой модальный диалог запуска, общий для всех питомцев."""
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle('Запустить приложение?')
+        dialog.setLabelText('Имя или путь к приложению:')
+        dialog.setTextEchoMode(QLineEdit.EchoMode.Normal)
+        dialog.setOkButtonText('ОК')
+        dialog.setCancelButtonText('Отмена')
+        dialog.setWindowFlags(dialog.windowFlags() |
+                              Qt.WindowType.WindowStaysOnTopHint)
+        dialog.resize(430, dialog.sizeHint().height())
+        if not dialog.exec():
+            return
+        command = dialog.textValue().strip()
+        if not command:
+            return
+        try:
+            launch_application(command)
+        except (OSError, ValueError) as exc:
+            box = QMessageBox(QMessageBox.Icon.Warning, 'Не удалось запустить',
+                              'Проверьте имя или путь к приложению.\n\n%s' % exc,
+                              QMessageBox.StandardButton.Ok, self)
+            box.setWindowFlags(box.windowFlags() |
+                               Qt.WindowType.WindowStaysOnTopHint)
+            box.exec()
+            return
+        self.pet.say('Запускаю!', 1.5)
+
+    def _show_pet_context_menu(self, global_pos):
+        menu = QMenu(self)
+        launch = menu.addAction('Запустить приложение?')
+        if menu.exec(global_pos) == launch:
+            self._ask_launch_application()
+
     def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.RightButton:
+            p = e.globalPosition().toPoint()
+            if self.pet.contains(QPointF(p.x(), p.y())):
+                self._show_pet_context_menu(p)
+                e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton:
             p = e.globalPosition().toPoint()
             # мини-игры: клики по игровым объектам (лакомства, пузырьки)
@@ -1397,12 +1514,9 @@ class PetWindow(QWidget):
             land = self._landing_support(self.pet.pos.x(),
                                          self.pet.pos.y())
             if land:
-                self._support, rect = land
-                self.floor_y = float(rect[1])
-                self._walk_x = (float(rect[0]), float(rect[2]))
+                self._attach_support(land[0], land[1])
             else:
-                self._support = None
-                self._walk_x = None
+                self._clear_support()
                 self.floor_y = float(self._taskbar_top())
             self.brain.released_grabbed()   # тихо выйти из позы «в руках»
             self._begin_fall()              # и падать на опору

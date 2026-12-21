@@ -404,6 +404,11 @@ class PetSprites:
             'lounge': pick1([['adv_lounge_0', 'adv_lounge_1'], self.SLEEP]),
             'eat': pick1([['adv_eat_%d' % i for i in range(4)], self.SIT]),
         }
+        if self.pet in ('cat', 'terrier'):
+            # Боковой цикл реальных шагов вместо фронтальной «столбиковой»
+            # позы. Pet.paint разворачивает его к стене и добавляет наклон;
+            # так у кота и собаки заметно чередуются лапы при подъёме.
+            self.ADVENTURE['climb'] = list(self.GAIT)
         self.PART = {
             'heart_s': 'part_heart_s', 'heart_b': 'part_heart_b',
             'zzz': 'part_zzz', 'smoke': 'part_smoke', 'dust': 'part_dust',
