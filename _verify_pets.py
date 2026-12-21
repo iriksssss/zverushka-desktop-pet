@@ -107,6 +107,46 @@ for pet in ('hamster', 'terrier', 'cat'):
     check(f'{pet}: edge_pad разумный', 16 <= pad <= 200, f'{pad:.0f}')
     check(f'{pet}: top_clearance >= base_h', p.top_clearance() >= p.base_h)
 
+print('== моргание и оконное приключение ==')
+for pet in ('hamster', 'terrier', 'cat'):
+    S = PetSprites(pet)
+    expected = {'hang_side': 3, 'hang_bottom': 3, 'climb': 4,
+                'lounge': 2, 'eat': 4}
+    for action, count in expected.items():
+        check(f'{pet}: {action} — {count} кадра',
+              len(S.ADVENTURE[action]) == count, str(S.ADVENTURE[action]))
+        for name in S.ADVENTURE[action]:
+            img, cx, pad = get_aligned(pet, name, H)
+            check(f'{pet}: {name} непустой и выровнен',
+                  img.height() == H and img.width() > 10 and pad == 0)
+    for suffix in ('_half', '_blink'):
+        check(f'{pet}: моргание react_00{suffix}', S.has('react_00' + suffix))
+    native = 'sit_1' if pet == 'hamster' else 'react_08'
+    with open(os.path.join('assets', 'sprites', pet, 'react_00_blink.png'), 'rb') as f:
+        blink_bytes = f.read()
+    with open(os.path.join('assets', 'sprites', pet, native + '.png'), 'rb') as f:
+        native_bytes = f.read()
+    check(f'{pet}: моргание использует нативный кадр без искажений',
+          blink_bytes == native_bytes)
+    check(f'{pet}: спрайт лакомства', S.has(S.PART['cookie']))
+    check(f'{pet}: спрайт усилия', S.has(S.PART['sweat']))
+    b = Brain()
+    p = Pet(b)
+    p.sprites = S
+    p.base_h = H
+    for action, pose in (('hang', 'side'), ('hang', 'bottom'),
+                         ('climb', 'side'), ('lounge', 'top'), ('eat', 'top')):
+        b.action = action
+        p.adventure_pose = pose
+        sheet, idx = p._pick_sheet()
+        check(f'{pet}: {action}/{pose} выбирает свой кадр',
+              sheet[idx].startswith('adv_'), sheet[idx])
+    p.adventure_pose = None
+    check(f'{pet}: производная поза наследует размер',
+          p._pose_scale('adv_climb_0') == p._pose_scale('react_02'))
+    check(f'{pet}: моргание наследует размер',
+          p._pose_scale('react_00_blink') == p._pose_scale('react_00'))
+
 print()
 if fails:
     print('ПРОВАЛЕНО:', ', '.join(fails))

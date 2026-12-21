@@ -14,6 +14,7 @@
   каждые 20 000 px пройденного пути +1.
 """
 import datetime
+import math
 
 # порог уровня L (L>=1): столько ВСЕГО XP нужно для уровня L
 # 1:0 2:50 3:150 4:300 5:500 6:750 7:1050 8:1400 9:1800 10:2250 ...
@@ -90,8 +91,33 @@ FOCUS_SECS = 1500.0        # 25 минут без кликов = фокус-бо
 class Progress:
     def __init__(self, data=None):
         self.d = dict(DEFAULTS)
-        if data:
-            self.d.update({k: v for k, v in data.items() if k in DEFAULTS})
+        if not isinstance(data, dict):
+            return
+        for key, default in DEFAULTS.items():
+            value = data.get(key, default)
+            if isinstance(default, bool):
+                self.d[key] = value if isinstance(value, bool) else default
+            elif isinstance(default, (int, float)):
+                if not isinstance(value, bool) and isinstance(value, (int, float)) \
+                        and math.isfinite(value) and 0 <= value <= 1e12:
+                    self.d[key] = type(default)(value)
+            elif isinstance(default, list):
+                if key == 'pets_seen':
+                    self.d[key] = list(dict.fromkeys(
+                        v for v in value if isinstance(v, str) and len(v) < 40)) \
+                        if isinstance(value, list) else []
+                elif key == '_click_xp_win':
+                    self.d[key] = [float(v) for v in value[-1000:]
+                                   if isinstance(v, (int, float)) and
+                                   not isinstance(v, bool) and math.isfinite(v)] \
+                        if isinstance(value, list) else []
+            elif isinstance(default, dict):
+                if isinstance(value, dict):
+                    self.d[key] = {k: v for k, v in value.items()
+                                   if k in ACHIEVEMENTS and isinstance(v, str)}
+            elif key == 'last_day':
+                self.d[key] = value if isinstance(value, str) and len(value) == 10 \
+                    else None
 
     # ---------- уровни ----------
     def level(self):

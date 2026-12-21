@@ -26,6 +26,8 @@ POSES = [
     ('fall', 'surprised', 0),
     ('sit', 'lonely', 0), ('sit', 'angry', 0), ('jump', 'happy', 1),
     ('crouch', 'scared', 0),
+    ('hang', 'playful', 1), ('climb', 'surprised', 1),
+    ('lounge', 'content', 0), ('eat', 'happy', 1),
 ]
 CELL = 300
 
@@ -42,6 +44,8 @@ def render_cell(pet, b, action, face, frame):
     b.action, b.face, b.direction, b.time = action, face, 1, 0.0
     b.action_left = 99.0
     pet.body_frame = float(frame)
+    pet.adventure_pose = 'side' if action in ('hang', 'climb') else \
+        'top' if action in ('lounge', 'eat') else None
     pet.particles = []
     pet.bubble_text = None
     pet.pos = QPointF(CELL / 2, CELL - 30)
@@ -87,6 +91,8 @@ def size_strip(pet_name):
         b.action, b.face, b.direction, b.time = a, f, 1, 0.0
         b.action_left = 99.0
         pet.body_frame = float(fr)
+        pet.adventure_pose = 'side' if a in ('hang', 'climb') else \
+            'top' if a in ('lounge', 'eat') else None
         sheet_, idx = pet._pick_sheet()
         names.append(('%s/%s' % (a, f), sheet_[idx]))
     cw = 260

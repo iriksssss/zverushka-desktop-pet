@@ -5,7 +5,7 @@ import random
 
 from PySide6.QtCore import QPointF, QRectF
 
-from sprites import POSE_SCALE, _content_bbox, get, get_aligned
+from sprites import POSE_SCALE, base_pose_name, _content_bbox, get, get_aligned
 
 # Размер фигурки: рендер — ПО КОНТЕНТУ (get_aligned): высота не «плывёт»
 # от кадра к кадру из-за разных прозрачных полей в файлах, низ контента —
@@ -42,6 +42,11 @@ class Pet:
         self.pos = QPointF(0, 0)      # центр низа зверушки (на «полу»)
         self.base_h = 120.0             # базовая высота (scale в настройках)
         self.body_frame = 0.0
+        self.blink_in = self.rng.uniform(2.0, 6.0)
+        self.blink_left = 0.0
+        self.blink_total = 0.0
+        self.blink_double = False
+        self.adventure_pose = None
         self.particles = []
         self.zzz_timer = 0.0
         self.speed = 60.0               # px/сек хода (базово)
@@ -64,7 +69,8 @@ class Pet:
         визуально по _pose_grid.py). Кадры вне таблицы — 1.0."""
         if self.sprites is None:
             return 1.0
-        return POSE_SCALE.get(self.sprites.pet, {}).get(name, 1.0)
+        scales = POSE_SCALE.get(self.sprites.pet, {})
+        return scales.get(base_pose_name(self.sprites.pet, name), 1.0)
 
     def top_clearance(self):
         """Максимальная высота рендера среди всех кадров: на столько
@@ -76,7 +82,8 @@ class Pet:
         val = self._edge_pad.get(key)
         if val is None:
             S = self.sprites
-            names = set(S.WALK + S.SIT + S.SLEEP + S.REACT_ALL)
+            names = set(S.WALK + S.SIT + S.SLEEP + S.REACT_ALL +
+                        S.ADVENTURE_ALL + S.BLINK_ALL)
             val = self.base_h * max(1.0, max(
                 self._pose_scale(n) for n in names))
             self._edge_pad[key] = val
@@ -94,7 +101,8 @@ class Pet:
         if pad is None:
             pad = 16.0
             S = self.sprites
-            names = set(S.WALK + S.SIT + S.SLEEP + S.REACT_ALL)
+            names = set(S.WALK + S.SIT + S.SLEEP + S.REACT_ALL +
+                        S.ADVENTURE_ALL + S.BLINK_ALL)
             for n in names:
                 x0, y0, x1, y1 = _content_bbox(S.pet, n)
                 w, hh = (x1 - x0 + 1), max(1, y1 - y0 + 1)
@@ -108,7 +116,9 @@ class Pet:
         h = self.body_height()
         w = h * 0.85
         h2 = h * 0.95
-        return QRectF(self.pos.x() - w / 2, self.pos.y() - h2, w, h2)
+        top = self.pos.y() if self.adventure_pose == 'bottom' \
+            else self.pos.y() - h2
+        return QRectF(self.pos.x() - w / 2, top, w, h2)
 
     def contains(self, p, margin=12.0):
         return self.footprint().adjusted(-margin, -margin, margin, margin).contains(p)
@@ -130,6 +140,7 @@ class Pet:
         self.pos = QPointF(max(left, min(right, self.pos.x())), ground_y)
         b.tick_face(dt)
         b.tick_action(dts, self.pos.x(), left, right)
+        self._tick_blink(dts)
         # В движении (walk/run) кадры переключаются от ПРОЙДЕННОГО ПУТИ
         # (см. move) — так лапы не «проскальзывают» и темп анимации всегда
         # совпадает со скоростью. В остальных действиях — от времени.
@@ -157,10 +168,43 @@ class Pet:
                               vx=self.rng.uniform(-6, 6), vy=-28,
                               life=1.0, size=self.base_h * 0.14)
 
+    def _tick_blink(self, dt):
+        eligible = self.brain.action in ('walk', 'run', 'sit') and \
+            self.brain.face not in ('sleepy', 'content')
+        if not eligible:
+            self.blink_left = 0.0
+            self.blink_double = False
+            return
+        if self.blink_left > 0:
+            self.blink_left = max(0.0, self.blink_left - dt)
+            if self.blink_left == 0:
+                if self.blink_double:
+                    self.blink_double = False
+                    self.blink_left = self.blink_total = 0.16
+                else:
+                    self.blink_in = self.rng.uniform(2.0, 6.0)
+            return
+        self.blink_in -= dt
+        if self.blink_in <= 0:
+            self.blink_left = self.blink_total = 0.20
+            self.blink_double = self.rng.random() < 0.18
+
+    def blink_active(self):
+        return self.blink_left > 0
+
+    def reset_animation(self):
+        self.body_frame = 0.0
+        self.blink_left = 0.0
+        self.blink_double = False
+        self.blink_in = self.rng.uniform(2.0, 6.0)
+        self.adventure_pose = None
+
     def _anim_speed(self):
         a = self.brain.action
         return {'sit': 0.8, 'sleep': 1.0, 'jump': 8.0, 'crouch': 12.0,
-                'stretch': 3.0, 'grabbed': 4.0, 'fall': 2.0}.get(a, 1.0)
+                'stretch': 3.0, 'grabbed': 4.0, 'fall': 2.0,
+                'hang': 2.2, 'climb': 5.0, 'lounge': 0.8,
+                'eat': 2.2}.get(a, 1.0)
 
     def move(self, dt):
         b = self.brain
@@ -185,6 +229,8 @@ class Pet:
     def add_particle(self, name, dx=0.0, dy=-1.0, vx=0.0, vy=-20.0,
                      life=1.4, size=None, flip=False):
         size = size or self.base_h * 0.2
+        if len(self.particles) >= 64:
+            del self.particles[0]
         self.particles.append(Particle(
             self.pos.x() + dx * self.base_h, self.pos.y() + dy * self.base_h,
             vx, vy, life, name, size, flip))
@@ -212,6 +258,17 @@ class Pet:
 
     # ---------- отрисовка ----------
     def _pick_sheet(self):
+        sheet, idx = self._pick_base_sheet()
+        if self.blink_active():
+            name = sheet[idx]
+            age = self.blink_total - self.blink_left
+            suffix = '_half' if age < 0.05 or self.blink_left < 0.05 else '_blink'
+            variant = name + suffix
+            if self.sprites.has(variant):
+                return [variant], 0
+        return sheet, idx
+
+    def _pick_base_sheet(self):
         """Выбор ПОЛНОГО тела (эмоция вшита в позу). Без оверлея мордочки."""
         S = self.sprites
         b = self.brain
@@ -229,6 +286,13 @@ class Pet:
             # падение на опору: «воздушный» кадр (react_19), без прыжкового
             # squash — высоту задаёт физика падения в app._tick_fall
             return S.FALL, n % len(S.FALL)
+        if a == 'hang':
+            sheet = S.ADVENTURE['hang_bottom' if self.adventure_pose == 'bottom'
+                                else 'hang_side']
+            return sheet, n % len(sheet)
+        if a in ('climb', 'lounge', 'eat'):
+            sheet = S.ADVENTURE[a]
+            return sheet, n % len(sheet)
         if a in S.REACT:  # jump / crouch / stretch / grabbed
             sheet = S.REACT[a]
             return sheet, n % len(sheet)
@@ -250,9 +314,9 @@ class Pet:
 
     def say(self, text, dur=5.0):
         """Показать облачко с фразой над головой на dur секунд."""
-        self.bubble_text = text
-        self.bubble_left = dur
-        self.bubble_dur = dur
+        self.bubble_text = str(text)[:240]
+        self.bubble_left = max(0.1, min(float(dur), 30.0))
+        self.bubble_dur = self.bubble_left
 
     def bubble_active(self):
         return bool(self.bubble_text) and self.bubble_left > 0
@@ -268,9 +332,13 @@ class Pet:
         # покачивание в такт шагу: два «приземления» за цикл из 6 кадров
         amp = {'walk': 0.016, 'run': 0.022}.get(a, 0.0)
         bob = math.sin(self.body_frame * math.pi / 3.0) * amp * h
-        if a == 'sleep':
-            # медленное «дыхание» во сне (позиционный bob, размер не меняется)
+        if a in ('sleep', 'lounge'):
+            # медленное «дыхание» (позиционный bob, размер не меняется)
             bob = math.sin(self.body_frame * 1.2) * 0.008 * h
+        elif a == 'sit':
+            bob = math.sin(b.time * 1.7) * 0.0035 * h
+        elif a == 'climb':
+            bob = math.sin(self.body_frame * math.pi) * 0.008 * h
         # подскок при прыжке
         squash = 0.0
         if a == 'jump':
@@ -305,10 +373,32 @@ class Pet:
             painter.rotate(sway)
             painter.drawImage(int(-cx_off), int(-body_h - pad_bottom), img)
             painter.restore()
+        elif a in ('hang', 'climb') and self.adventure_pose != 'bottom':
+            sway = (-3.0 if a == 'climb' else 1.5) * b.direction + \
+                math.sin(self.body_frame * 1.4) * (2.0 if a == 'climb' else 1.0)
+            painter.save()
+            painter.translate(self.pos.x(), floor_line)
+            painter.rotate(sway)
+            painter.drawImage(int(-cx_off), int(-body_h - pad_bottom), img)
+            painter.restore()
+        elif a == 'hang' and self.adventure_pose == 'bottom':
+            painter.drawImage(int(self.pos.x() - cx_off),
+                              int(floor_line + pad_bottom), img)
         else:
             bx = int(self.pos.x() - cx_off)
             by = int(floor_line - body_h - pad_bottom)
             painter.drawImage(bx, by, img)
+
+        if a == 'eat' and self.sprites.has(self.sprites.PART['cookie']):
+            phase = int(self.body_frame) % 4
+            size = self.base_h * (0.24 if phase < 3 else 0.18)
+            cookie = get(self.sprites.pet, self.sprites.PART['cookie'],
+                         int(size), False)
+            cx = self.pos.x() + b.direction * self.base_h * 0.34
+            cy = floor_line - self.base_h * (0.48 + 0.06 * math.sin(
+                self.body_frame * math.pi))
+            painter.drawImage(int(cx - cookie.width() / 2),
+                              int(cy - cookie.height() / 2), cookie)
 
         # частицы (с затуханием через opacity)
         painter.save()

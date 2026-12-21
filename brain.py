@@ -6,6 +6,9 @@ import random
 A_WALK, A_RUN, A_SIT, A_SLEEP = 'walk', 'run', 'sit', 'sleep'
 A_JUMP, A_CROUCH, A_STRETCH, A_GRABBED = 'jump', 'crouch', 'stretch', 'grabbed'
 A_FALL = 'fall'                     # падение на опору после переноса
+A_HANG, A_CLIMB = 'hang', 'climb'   # вис на рамке и подъём вдоль неё
+A_LOUNGE, A_EAT = 'lounge', 'eat'   # отдых и лакомство наверху окна
+WINDOW_ACTIONS = (A_HANG, A_CLIMB, A_LOUNGE, A_EAT)
 
 # Приоритеты лиц (чем выше, тем сильнее)
 P = {'dragged': 10, 'surprised': 9, 'angry': 7,
@@ -52,7 +55,7 @@ class Brain:
         self.phrase_in -= dt
         if self.phrase_in <= 0:
             self.phrase_in = self._next_phrase_delay()
-            if self.action not in (A_SLEEP, A_GRABBED):
+            if self.action not in (A_SLEEP, A_GRABBED) + WINDOW_ACTIONS:
                 self.events.append(('phrase',))
         if self.face_left > 0:
             self.face_left -= dt
@@ -98,10 +101,12 @@ class Brain:
         return {A_WALK: r.uniform(4, 10), A_RUN: r.uniform(1.6, 3.0),
                 A_SIT: r.uniform(5, 12), A_SLEEP: r.uniform(240, 480),
                 A_JUMP: 1.0, A_CROUCH: 0.6, A_STRETCH: 0.9,
-                A_GRABBED: 9999, A_FALL: 9999}[action]
+                A_GRABBED: 9999, A_FALL: 9999,
+                A_HANG: 9999, A_CLIMB: 9999,
+                A_LOUNGE: 9999, A_EAT: 9999}[action]
 
     def tick_action(self, dt, x, screen_left, screen_right):
-        if self.action in (A_GRABBED, A_FALL):
+        if self.action in (A_GRABBED, A_FALL) + WINDOW_ACTIONS:
             return
         self.action_left -= dt * self.tempo
         moving = self.action in (A_WALK, A_RUN)

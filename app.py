@@ -7,6 +7,7 @@ import time
 
 import ctypes
 import math
+import winreg
 from ctypes import wintypes
 
 sys.path.insert(0, r'C:\pylib')
@@ -17,7 +18,8 @@ from PySide6.QtGui import (QAction, QActionGroup, QCursor, QIcon, QPainter,
 from PySide6.QtWidgets import (QApplication, QMenu, QMessageBox,
                                QSystemTrayIcon, QWidget)
 
-from brain import Brain, A_RUN, A_SIT, A_SLEEP, A_JUMP, A_FALL
+from brain import (Brain, A_RUN, A_SIT, A_SLEEP, A_JUMP, A_FALL,
+                   A_HANG, A_CLIMB, A_LOUNGE, A_EAT, A_WALK)
 from pet import Pet
 from progress import Progress, ACHIEVEMENTS
 import sprites as sprites_mod
@@ -34,7 +36,10 @@ def _load_phrases():
     try:
         with open(p, encoding='utf-8') as f:
             data = json.load(f)
-        phrases = [s for s in data.get('phrases', []) if isinstance(s, str)]
+        if not isinstance(data, dict):
+            raise ValueError('phrases root must be an object')
+        phrases = [s.strip()[:240] for s in data.get('phrases', [])[:500]
+                   if isinstance(s, str) and s.strip()]
         if phrases:
             return phrases
     except Exception:
@@ -49,6 +54,11 @@ TEASES = [
     'Не поймаешь!', 'Слишком медленно!', 'Я быстрее!',
     'Хи-хи, ещё разок!', 'Почти-почти!', 'Тут я, а тут меня нет!',
     'Догоняй-догоняй!', 'А вот и нет!',
+]
+WINDOW_TEASES = [
+    'Твои окна теперь мои!', 'Под окном теплее!', 'Я тут главный по рамкам!',
+    'Не закроешь — я держусь!', 'Вид снизу? Очень смешной!',
+    'Работай, я пока повишу!', 'Это моя новая штанга!',
 ]
 
 # Мини-игры: длительность, кулдаун, подсказки для меню и облачка
@@ -125,8 +135,93 @@ def _app_dir():
 SETTINGS_PATH = os.path.join(_app_dir(), 'settings.json')
 # scale по умолчанию 0.4 — первая зверушка на чужом ПК маленькая и не
 # мешает; увеличивается из меню (23.11, по просьбе пользователя)
+# autostart по умолчанию ВКЛ (21.12): зверушка сама появляется после
+# включения ПК; отключается галочкой в меню трея
 DEFAULTS = {'scale': 0.4, 'speed': 1.0, 'pet': 'hamster',
-            'pos_x': None}
+            'pos_x': None, 'autostart': True}
+
+# ---------- автозагрузка (HKCU\...\Run) ----------
+_RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+_AUTOSTART_NAME = 'Zverushka'
+
+
+def _autostart_command():
+    """Команда автозапуска: exe в frozen-сборке, иначе pythonw+app.py."""
+    if getattr(sys, 'frozen', False):
+        return '"%s"' % sys.executable
+    pyw = sys.executable
+    base, exe = os.path.split(pyw)
+    cand = os.path.join(base, 'pythonw.exe')
+    if os.path.exists(cand):
+        pyw = cand
+    return '"%s" "%s"' % (pyw, os.path.join(HERE, 'app.py'))
+
+
+def autostart_enabled(name=_AUTOSTART_NAME):
+    """Есть ли запись в автозагрузке текущего пользователя."""
+    return autostart_command_current(name) is not None
+
+
+def autostart_command_current(name=_AUTOSTART_NAME):
+    """Текущая команда автозапуска из реестра (None, если записи нет)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+            val, _ = winreg.QueryValueEx(k, name)
+        return val
+    except OSError:
+        return None
+
+
+def autostart_set(on, name=_AUTOSTART_NAME):
+    """Включает/выключает автозагрузку; ошибки реестра глушим —
+    зверушка не должна падать из-за невозможности записи."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, name, 0, winreg.REG_SZ,
+                                  _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, name)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _number(value, default, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+            not math.isfinite(value):
+        return default
+    return max(lo, min(float(value), hi))
+
+
+def _validated_settings(data):
+    out = dict(DEFAULTS)
+    if not isinstance(data, dict):
+        return out
+    out['scale'] = _number(data.get('scale'), DEFAULTS['scale'], 0.4, 2.5)
+    out['speed'] = _number(data.get('speed'), DEFAULTS['speed'], 0.2, 3.0)
+    pet = data.get('pet')
+    if isinstance(pet, str) and pet in available_pets():
+        out['pet'] = pet
+    pos_x = data.get('pos_x')
+    if pos_x is not None:
+        value = _number(pos_x, None, -100000.0, 100000.0)
+        out['pos_x'] = value
+    if isinstance(data.get('progress'), dict):
+        out['progress'] = data['progress']
+    return out
+
+
+def _read_settings():
+    try:
+        with open(SETTINGS_PATH, encoding='utf-8') as f:
+            return _validated_settings(json.load(f))
+    except (OSError, ValueError, TypeError):
+        return dict(DEFAULTS)
+
 
 # Подсказка «как общаться со зверушкой» (пункт меню трея)
 HINTS_TEXT = (
@@ -140,6 +235,8 @@ HINTS_TEXT = (
     '• Без внимания: через ~4 минуты засыпает на подушке,\n'
     '  через 10 минут — скучает\n'
     '• Примерно раз в час — облачко с тёплой фразой\n'
+    '• Иногда прыгает на обычное окно: висит, карабкается,\n'
+    '  отдыхает наверху и ест печеньку\n'
     '• Игры — в меню «Игры»: догонялки, лакомства, пузырьки\n'
     '• Прогресс, уровни и ачивки — в меню «Прогресс»'
 )
@@ -246,6 +343,8 @@ class PetWindow(QWidget):
         self._bubbles = []                  # пузырьки: [{'x','y','r','vy','t'}]
         self._pops = []                     # вспышки лопнувших пузырьков
         self._bubble_spawn = 0.0
+        self._adventure = None
+        self._next_adventure = time.time() + self.pet.rng.uniform(35.0, 70.0)
         # прогресс (XP/уровни/ачивки/стрик) — хранится в settings.json
         self.progress = Progress(self.settings.get('progress'))
         self._tray = self._make_tray()
@@ -258,6 +357,21 @@ class PetWindow(QWidget):
         self.timer.timeout.connect(self._on_tick)
         self.timer.start(30)  # ~33 fps — плавнее
         self._last_t = None
+
+        # автозагрузка: реестр приводим к настройке (по умолчанию ВКЛ —
+        # при первом запуске запись в Run создаётся сама); если exe
+        # переехал (другая папка/сборка) — команду обновляем
+        try:
+            want = bool(self.settings.get('autostart', True))
+            have = autostart_enabled()
+            if want != have:
+                autostart_set(want)
+            elif want and autostart_command_current() != \
+                    _autostart_command():
+                autostart_set(True)
+            self._m_autostart.setChecked(autostart_enabled())
+        except Exception:
+            pass
 
     def ground_y(self):
         return self.floor_y
@@ -289,8 +403,10 @@ class PetWindow(QWidget):
 
     def go_to_taskbar(self):
         """Вернуть зверушку на панель задач (пункт меню трея)."""
+        had_adventure = self._adventure is not None
+        self._cancel_adventure(False)
         y = self._taskbar_top()
-        if abs(self.floor_y - y) < 2:
+        if abs(self.floor_y - y) < 2 and not had_adventure:
             return  # уже там
         self._support = None
         self._walk_x = None
@@ -449,6 +565,237 @@ class PetWindow(QWidget):
             self.floor_y = float(rect[1])
             self.pet.pos.setY(self.floor_y)
 
+    # ---------- самостоятельное приключение на рамке окна ----------
+    def _adventure_windows(self):
+        found = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                         wintypes.LPARAM)
+
+        def _cb(hwnd, lp):
+            try:
+                rect = self._window_info(hwnd)
+                if rect and self._good_support(hwnd, rect):
+                    found.append((hwnd, rect))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return found
+
+    def _adventure_target(self, hwnd, rect, edge):
+        h = self.pet.base_h
+        left, top, right, bottom = map(float, rect)
+        if right <= self.geom.left() + 30 or left >= self.geom.right() - 30:
+            return None
+        if edge == 'bottom':
+            if bottom + h > self.geom.bottom() - 4 or \
+                    bottom > self.floor_y - 0.35 * h:
+                return None
+            lo, hi = left + 0.6 * h, right - 0.6 * h
+            if hi <= lo:
+                return None
+            x = max(lo, min(self.pet.pos.x(), hi))
+            return {'hwnd': hwnd, 'rect': tuple(map(float, rect)),
+                    'edge': edge, 'phase': 'approach', 't': 0.0,
+                    'check': 0.25, 'approach_x': x, 'target': (x, bottom)}
+        if edge != 'side' or bottom - top < 1.35 * h:
+            return None
+        side = 'left' if self.pet.pos.x() <= (left + right) / 2 else 'right'
+        direction = 1 if side == 'left' else -1
+        x = left - 0.38 * h if side == 'left' else right + 0.38 * h
+        pad = self.pet.edge_pad()
+        if not self.geom.left() + pad <= x <= self.geom.right() - pad:
+            return None
+        lo, hi = top + 1.02 * h, bottom - 0.08 * h
+        if hi <= lo:
+            return None
+        y = max(lo, min(self.floor_y - 1.4 * h, hi))
+        return {'hwnd': hwnd, 'rect': tuple(map(float, rect)),
+                'edge': edge, 'side': side, 'direction': direction,
+                'phase': 'approach', 't': 0.0, 'check': 0.25,
+                'approach_x': x, 'target': (x, y)}
+
+    def start_window_adventure(self, hwnd=None, edge=None):
+        """Начать подход к обычному окну; False, если сейчас нельзя."""
+        if self._adventure or self.dragging or self.game_active() or \
+                self.brain.tempo <= 0 or self._fall or not self.isVisible() or \
+                self.brain.action not in (A_WALK, A_RUN, A_SIT):
+            return False
+        choices = []
+        if hwnd is not None:
+            rect = self._window_info(hwnd)
+            if rect and self._good_support(hwnd, rect):
+                choices = [(hwnd, rect)]
+        else:
+            choices = self._adventure_windows()
+        self.pet.rng.shuffle(choices)
+        for wh, rect in choices:
+            edges = [edge] if edge else ['side', 'bottom']
+            self.pet.rng.shuffle(edges)
+            for ed in edges:
+                target = self._adventure_target(wh, rect, ed)
+                if target is None:
+                    continue
+                self._support = None
+                self._walk_x = None
+                self._adventure = target
+                self.pet.adventure_pose = None
+                self.brain.direction = 1 if target['approach_x'] >= self.pet.pos.x() else -1
+                self.brain.set_face('happy', 3.0)
+                self.brain.do(A_RUN, 9999, force=True)
+                if abs(target['approach_x'] - self.pet.pos.x()) < 10:
+                    self._begin_adventure_jump()
+                self.update()
+                return True
+        return False
+
+    def _cancel_adventure(self, fall=True):
+        if self._adventure is None:
+            return
+        self._adventure = None
+        self.pet.adventure_pose = None
+        self._next_adventure = time.time() + self.pet.rng.uniform(120.0, 240.0)
+        if not fall and self.brain.action in (A_HANG, A_CLIMB, A_LOUNGE, A_EAT):
+            self.brain.do(A_SIT, 4.0, force=True)
+            self.brain.set_face('normal', 0.1, force=True)
+        if fall:
+            self._support = None
+            self._walk_x = None
+            self.floor_y = float(self._taskbar_top())
+            self._begin_fall()
+        self.update()
+
+    def _adventure_rect_ok(self):
+        a = self._adventure
+        rect = self._window_info(a['hwnd'])
+        if rect is None or not self._good_support(a['hwnd'], rect):
+            return False
+        return max(abs(float(rect[i]) - a['rect'][i]) for i in range(4)) <= 3.0
+
+    def _begin_adventure_jump(self):
+        a = self._adventure
+        if a is None:
+            return
+        self.pet.pos.setX(a['approach_x'])
+        a['phase'] = 'jump'
+        a['t'] = 0.0
+        a['duration'] = 0.78
+        a['start'] = (self.pet.pos.x(), self.pet.pos.y())
+        self.brain.direction = a.get('direction', self.brain.direction)
+        self.brain.set_face('surprised', 2.0, force=True)
+        self.brain.do(A_JUMP, 9999, force=True)
+        self.pet.body_frame = 0.0
+        self.pet.burst('jump')
+
+    def _finish_adventure(self):
+        a = self._adventure
+        rect = a['rect']
+        self._support = a['hwnd']
+        self._walk_x = (rect[0], rect[2])
+        self.floor_y = rect[1]
+        self.pet.pos.setY(rect[1])
+        self.pet.adventure_pose = None
+        self._adventure = None
+        self._next_adventure = time.time() + self.pet.rng.uniform(120.0, 240.0)
+        self.brain.set_face('loved', 3.5, force=True)
+        self.brain.do(A_SIT, 8.0, force=True)
+        self.pet.burst('hearts')
+        self.update()
+
+    def _tick_adventure(self, dt):
+        a = self._adventure
+        if a is None or self.brain.tempo <= 0 or not self.isVisible():
+            return
+        dt *= self.brain.tempo
+        a['t'] += dt
+        a['check'] -= dt
+        if a['check'] <= 0:
+            a['check'] = 0.25
+            if not self._adventure_rect_ok():
+                self._cancel_adventure(True)
+                return
+        phase = a['phase']
+        if phase == 'approach':
+            dx = a['approach_x'] - self.pet.pos.x()
+            if abs(dx) < 8:
+                self._begin_adventure_jump()
+                return
+            self.brain.direction = 1 if dx > 0 else -1
+            step = math.copysign(min(abs(dx), self.pet.speed * 1.8 * dt), dx)
+            self.pet.pos.setX(self.pet.pos.x() + step)
+            self.pet.body_frame += abs(step) / max(7.0, self.pet.base_h * 0.16)
+            self.pet.px_walked += abs(step)
+            return
+        if phase == 'jump':
+            u = min(1.0, a['t'] / a['duration'])
+            sx, sy = a['start']
+            tx, ty = a['target']
+            arc = min(190.0, abs(ty - sy) * 0.28 + self.pet.base_h * 0.65)
+            self.pet.pos.setX(sx + (tx - sx) * u)
+            self.pet.pos.setY(sy + (ty - sy) * u - math.sin(math.pi * u) * arc)
+            if u >= 1.0:
+                a['phase'] = 'hang'
+                a['t'] = 0.0
+                self.pet.adventure_pose = a['edge']
+                self.brain.do(A_HANG, 9999, force=True)
+                self.brain.set_face('playful', 3.0, force=True)
+                if a['edge'] == 'bottom':
+                    self.pet.say(self.pet.rng.choice(WINDOW_TEASES), 3.0)
+                else:
+                    self.pet.say('Пф-ф… сейчас взберусь!', 1.5)
+            return
+        if phase == 'hang':
+            if a['edge'] == 'bottom' and a['t'] >= 3.2:
+                self._cancel_adventure(True)
+            elif a['edge'] == 'side' and a['t'] >= 1.1:
+                rect = a['rect']
+                a['phase'] = 'climb'
+                a['t'] = 0.0
+                a['duration'] = max(3.0, min(7.0,
+                    (self.pet.pos.y() - rect[1]) / 38.0))
+                a['start'] = (self.pet.pos.x(), self.pet.pos.y())
+                a['sweat'] = 0.0
+                self.brain.do(A_CLIMB, 9999, force=True)
+                self.brain.set_face('surprised', a['duration'], force=True)
+            return
+        if phase == 'climb':
+            u = min(1.0, a['t'] / a['duration'])
+            steps = u * 8.0
+            progress = (math.floor(steps) + min(1.0, (steps % 1.0) * 1.45)) / 8.0
+            sx, sy = a['start']
+            self.pet.pos.setY(sy + (a['rect'][1] - sy) * progress)
+            self.pet.pos.setX(sx + math.sin(steps * math.pi) * self.pet.base_h * 0.035)
+            a['sweat'] -= dt
+            if a['sweat'] <= 0:
+                a['sweat'] = 0.48
+                self.pet.add_particle('sweat', dx=0.25 * a['direction'], dy=-0.85,
+                                      vx=12 * a['direction'], vy=-25,
+                                      life=0.8, size=self.pet.base_h * 0.20)
+            if u >= 1.0:
+                rect = a['rect']
+                x = rect[0] + self.pet.base_h * 0.72 if a['side'] == 'left' \
+                    else rect[2] - self.pet.base_h * 0.72
+                self.pet.pos.setX(x)
+                self.pet.pos.setY(rect[1])
+                self.pet.adventure_pose = 'top'
+                a['phase'] = 'lounge'
+                a['t'] = 0.0
+                self.brain.do(A_LOUNGE, 9999, force=True)
+                self.brain.set_face('content', 3.0, force=True)
+                self.pet.body_frame = 0.0
+            return
+        if phase == 'lounge' and a['t'] >= 3.0:
+            a['phase'] = 'eat'
+            a['t'] = 0.0
+            self.brain.do(A_EAT, 9999, force=True)
+            self.brain.set_face('happy', 4.2, force=True)
+            self.pet.body_frame = 0.0
+            self.pet.say('Лакомство за тяжёлый подъём!', 2.8)
+            return
+        if phase == 'eat' and a['t'] >= 4.2:
+            self._finish_adventure()
+
     def _load_pet(self, pet):
         """Привязать спрайты питомца (папка assets/sprites/<pet>)."""
         pets = available_pets()
@@ -456,7 +803,7 @@ class PetWindow(QWidget):
             pet = DEFAULT_PET if DEFAULT_PET in pets else pets[0]
         self.settings['pet'] = pet
         self.pet.sprites = PetSprites(pet)
-        self.pet.body_frame = 0.0
+        self.pet.reset_animation()
         ip = icon_path(pet)
         if os.path.isfile(ip):
             app_icon = QIcon(ip)
@@ -466,6 +813,7 @@ class PetWindow(QWidget):
         self.update()
 
     def set_pet(self, pet):
+        self._cancel_adventure(False)
         self._load_pet(pet)
         self._progress_events(self.progress.on_pet_seen(
             pet, available_pets(), time.time()))
@@ -485,6 +833,12 @@ class PetWindow(QWidget):
         a = QAction('Показать', menu)
         a.triggered.connect(lambda: self.setVisible(True))
         menu.addAction(a)
+        a = QAction('Автозагрузка', menu, checkable=True)
+        a.setToolTip('Запускать зверушку вместе с Windows')
+        a.setChecked(autostart_enabled())
+        a.toggled.connect(self._toggle_autostart)
+        menu.addAction(a)
+        self._m_autostart = a
         a = QAction('На панель задач', menu)
         a.setToolTip('Вернуть зверушку бегать по панели задач')
         a.triggered.connect(self.go_to_taskbar)
@@ -546,6 +900,13 @@ class PetWindow(QWidget):
         return tray
 
     # ---------- прогресс (RPG-lite) ----------
+    def _toggle_autostart(self, on):
+        """Галочка «Автозагрузка» в трее: пишем реестр + настройку."""
+        autostart_set(on)
+        self.settings['autostart'] = bool(on)
+        self.save_settings()
+        self._m_autostart.setChecked(autostart_enabled())
+
     def _show_hints(self):
         """Подсказка «Что умеет зверушка» — сводка действий и реакций.
         Окно поверх всех (наш fullscreen-пол — topmost)."""
@@ -566,12 +927,15 @@ class PetWindow(QWidget):
     def start_game(self, kind):
         """Запуск мини-игры (вид kind из GAMES)."""
         now = time.time()
+        if kind not in GAMES:
+            return
         g = GAMES[kind]
         if self.game_active() or now < self._game_cd[kind]:
             return
         if self.brain.tempo <= 0:
             self.pet.say('Сними меня с паузы — тогда поиграем!')
             return
+        self._cancel_adventure(False)
         self._game_kind = kind
         self._game_end = now + g['secs']
         self._game_score = 0
@@ -858,10 +1222,11 @@ class PetWindow(QWidget):
         # в догонялках зверушкой движет игра (бег по всему экрану) —
         # обычное горизонтальное move() и «пол» не применяем
         tag_2d = self.game_active() and self._game_kind == 'tag'
-        if not tag_2d:
+        adventure = self._adventure is not None
+        if not tag_2d and not adventure:
             self.pet.move(dt)
-        floor = self.pet.pos.y() if (self.dragging or tag_2d or self._fall) \
-            else self.ground_y()
+        floor = self.pet.pos.y() if (self.dragging or tag_2d or self._fall or
+                                    adventure) else self.ground_y()
         # границы прогулки: весь экран или ширина окна-опоры
         wl, wr = self._walk_x or (self.geom.left(), self.geom.right())
         self.pet.tick(dt, floor, wl, wr)
@@ -869,6 +1234,13 @@ class PetWindow(QWidget):
         self._handle_drag()
         self._handle_events()
         self._tick_game(dt)
+        self._tick_adventure(dt)
+        if self._adventure is None and not self.game_active() and \
+                not self.dragging and not self._fall and \
+                self.brain.action not in (A_SLEEP, 'grabbed', 'fall') and \
+                now >= self._next_adventure:
+            if not self.start_window_adventure():
+                self._next_adventure = now + 20.0
         self._update_hover(dt)
         # опора-окно жива и на месте? (проверка ~раз в 1.2 с)
         if self._support and self._tick_n % 40 == 0 and not self.dragging \
@@ -886,6 +1258,7 @@ class PetWindow(QWidget):
             set_topmost(self._hwnd, True)  # Windows иногда отнимает topmost
         a = self.brain.action
         idle = a in ('sit', 'sleep') and not self.pet.particles \
+            and not self.pet.blink_active() \
             and not self.pet.bubble_active() and not self.game_active() \
             and not self._treats and not self._bubbles and not self._pops
         if idle and self._tick_n % 5 != 0 and self._last_face == self.brain.face:
@@ -990,6 +1363,7 @@ class PetWindow(QWidget):
                     e.accept()
                     return
             if self.pet.contains(QPointF(p.x(), p.y())):
+                self._cancel_adventure(False)
                 self.dragging = True
                 self._drag_moved = 0.0
                 self.drag_off = (p.x() - int(self.pet.pos.x()),
@@ -1144,13 +1518,7 @@ class PetWindow(QWidget):
 
     # ---------- settings ----------
     def _load_settings(self):
-        s = dict(DEFAULTS)
-        try:
-            with open(SETTINGS_PATH, encoding='utf-8') as f:
-                s.update(json.load(f))
-        except Exception:
-            pass
-        return s
+        return _read_settings()
 
     def save_settings(self):
         self.settings['pos_x'] = int(self.pet.pos.x())
@@ -1158,11 +1526,18 @@ class PetWindow(QWidget):
         # возвращается на панель задач.
         self.settings.pop('pos_y', None)
         self.settings['progress'] = self.progress.d
+        tmp = SETTINGS_PATH + '.tmp'
         try:
-            with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, indent=1)
-        except Exception:
-            pass
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.settings, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, SETTINGS_PATH)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     def closeEvent(self, e):
         self.save_settings()
@@ -1182,12 +1557,7 @@ def main():
             '(иконка рядом с часами, возможно, в свёрнутых иконках).')
         return
     # иконка выбранного питомца (до создания окна)
-    s = dict(DEFAULTS)
-    try:
-        with open(SETTINGS_PATH, encoding='utf-8') as f:
-            s.update(json.load(f))
-    except Exception:
-        pass
+    s = _read_settings()
     pets = available_pets()
     pet = s.get('pet', DEFAULT_PET)
     if pet not in pets:

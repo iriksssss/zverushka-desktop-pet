@@ -24,7 +24,10 @@ from PySide6.QtWidgets import QApplication                        # noqa: E402
 
 app = QApplication([])
 from brain import Brain, A_GRABBED, A_SIT, A_SLEEP, A_STRETCH, A_WALK  # noqa: E402
-from app import PetWindow                                          # noqa: E402
+from app import PetWindow, WINDOW_TEASES, _validated_settings       # noqa: E402
+from pet import Pet                                                 # noqa: E402
+from sprites import PetSprites                                      # noqa: E402
+from progress import Progress                                       # noqa: E402
 
 fails = []
 
@@ -183,7 +186,17 @@ check('за ~10 мин сидения были content и playful',
       seen == {'content', 'playful'}, str(seen))
 
 print('== ПРИЛОЖЕНИЕ: мышиные события ==')
+# не трогаем РЕАЛЬНУЮ автозагрузку реестра: PetWindow.__init__
+# синхронизирует Run-запись — в тестах глушим
+import app as _app_mod
+_ORIG_AS = (_app_mod.autostart_set, _app_mod.autostart_enabled,
+            _app_mod.autostart_command_current)
+_app_mod.autostart_set = lambda *a, **k: None
+_app_mod.autostart_enabled = lambda *a, **k: True
+_app_mod.autostart_command_current = lambda *a, **k: ''
 win = PetWindow()
+(_app_mod.autostart_set, _app_mod.autostart_enabled,
+ _app_mod.autostart_command_current) = _ORIG_AS
 win.show()
 pet = win.pet
 cx, cy = pet.pos.x(), pet.pos.y() - pet.base_h / 2
@@ -313,6 +326,175 @@ for _ in range(300):
 check('падение на панель задач завершилось',
       win._fall is None and abs(win.pet.pos.y() - win.floor_y) < 1,
       f'{win.pet.pos.y():.0f}')
+
+print('== МОРГАНИЕ ==')
+b = Brain()
+p = Pet(b)
+p.sprites = PetSprites('hamster')
+p.base_h = 100.0
+p.pos = QPointF(300, 500)
+p.blink_in = 0.01
+p.tick(0.02, 500, 0, 1000)
+check('моргание начинается по таймеру', p.blink_active())
+check('первая фаза — полуприкрытые глаза',
+      p._pick_sheet()[0][0].endswith('_half'), p._pick_sheet()[0][0])
+p.tick(0.08, 500, 0, 1000)
+check('средняя фаза — закрытые глаза',
+      p._pick_sheet()[0][0].endswith('_blink'), p._pick_sheet()[0][0])
+for _ in range(20):
+    p.tick(0.02, 500, 0, 1000)
+check('моргание закончилось и переотложилось',
+      not p.blink_active() and 2.0 <= p.blink_in <= 6.0)
+b.do(A_SLEEP, 100.0, force=True)
+p.blink_in = 0.01
+p.tick(0.02, 500, 0, 1000)
+check('во сне моргание не запускается', not p.blink_active())
+b.do(A_SIT, 100.0, force=True)
+b.tempo = 0.0
+p.blink_in = 0.01
+p.tick(0.1, 500, 0, 1000)
+check('на паузе таймер моргания заморожен', p.blink_in == 0.01)
+b.tempo = 1.0
+for _ in range(100):
+    p.add_particle('dust')
+check('частицы ограничены 64', len(p.particles) == 64)
+
+print('== ПРИЛОЖЕНИЕ: приключение на окне ==')
+win._adventure = None
+win._fall = None
+win.dragging = False
+win._game_kind = None
+win.brain.tempo = 1.0
+win.brain.do(A_SIT, 99.0, force=True)
+win._support = None
+win._walk_x = None
+win.floor_y = float(win._taskbar_top())
+win.pet.pos = QPointF(500, win.floor_y)
+rect = (win.geom.left() + win.geom.width() * 0.25,
+        win.geom.top() + win.pet.top_clearance() + 10.0,
+        win.geom.right() - win.geom.width() * 0.25,
+        win.geom.bottom() - 250.0)
+win._window_info = lambda hwnd: rect if hwnd == 777 else None
+check('можно начать сценарий на боковой кромке',
+      win.start_window_adventure(777, 'side'))
+check('сценарий начинается с подхода', win._adventure['phase'] == 'approach')
+seen = set()
+for _ in range(600):
+    if win._adventure is None:
+        break
+    seen.add(win._adventure['phase'])
+    win._tick_adventure(0.05)
+check('полный сценарий: подход/прыжок/вис/подъём/отдых/еда',
+      seen == {'approach', 'jump', 'hang', 'climb', 'lounge', 'eat'}, str(seen))
+check('сценарий завершился без зависания', win._adventure is None)
+check('после еды зверушка наверху окна',
+      win._support == 777 and win.floor_y == rect[1] and
+      win.brain.action == A_SIT)
+check('границы прогулки восстановлены', win._walk_x == (rect[0], rect[2]))
+
+win._support = None
+win._walk_x = None
+win.floor_y = float(win._taskbar_top())
+win.pet.pos = QPointF(800, win.floor_y)
+check('можно начать сценарий на нижней кромке',
+      win.start_window_adventure(777, 'bottom'))
+for _ in range(100):
+    if win._adventure and win._adventure['phase'] == 'hang':
+        break
+    win._tick_adventure(0.05)
+check('нижняя кромка: состояние виса',
+      win._adventure and win._adventure['phase'] == 'hang')
+check('нижняя кромка: дразнящая фраза',
+      win.pet.bubble_text in WINDOW_TEASES, str(win.pet.bubble_text))
+check('перевёрнутая поза имеет хит-тест ниже кромки',
+      win.pet.footprint().top() >= rect[3] - 1)
+for _ in range(100):
+    if win._adventure is None:
+        break
+    win._tick_adventure(0.05)
+check('нижний вис завершается падением вниз',
+      win._adventure is None and win._fall is not None)
+
+win._fall = None
+win.brain.do(A_SIT, 99.0, force=True)
+win.pet.pos = QPointF(500, win.floor_y)
+win.start_window_adventure(777, 'side')
+a = win._adventure
+a['phase'] = 'climb'
+a['t'] = 1.0
+a['duration'] = 4.0
+a['start'] = (win.pet.pos.x(), win.pet.pos.y())
+a['sweat'] = 0.0
+win.brain.tempo = 0.0
+t0 = a['t']
+win._tick_adventure(1.0)
+check('пауза замораживает подъём', win._adventure['t'] == t0)
+win.brain.tempo = 1.0
+rect = (rect[0] + 50.0, rect[1], rect[2] + 50.0, rect[3])
+win._tick_adventure(0.3)
+check('сдвиг окна отменяет сценарий', win._adventure is None)
+check('после сдвига окна зверушка падает на панель задач',
+      win._support is None and (win._fall is not None or
+      abs(win.pet.pos.y() - win.floor_y) < 1))
+win._fall = None
+win.brain.do(A_SIT, 99.0, force=True)
+win.pet.pos = QPointF(500, win.floor_y)
+win._adventure = {'hwnd': 777}
+win.brain.do('hang', 9999, force=True)
+win._cancel_adventure(False)
+check('отмена без падения выходит из специальной позы',
+      win._adventure is None and win.brain.action == A_SIT)
+
+print('== НАСТРОЙКИ: проверка типов и границ ==')
+s = _validated_settings({'scale': 'огромный', 'speed': float('nan'),
+                         'pet': '../outside', 'pos_x': True,
+                         'progress': [], 'unknown': 'discard'})
+check('повреждённые настройки заменяются безопасными',
+      s['scale'] == 0.4 and s['speed'] == 1.0 and
+      s['pet'] == 'hamster' and s['pos_x'] is None)
+check('неизвестные ключи отбрасываются', 'unknown' not in s)
+s = _validated_settings({'scale': 999, 'speed': -5})
+check('числовые настройки ограничены', s['scale'] == 2.5 and s['speed'] == 0.2)
+pbad = Progress({'xp': 'много', 'clicks': -100, 'achievements': [],
+                 '_click_xp_win': ['bad', float('inf')], '_focus_done': 'yes'})
+check('повреждённый прогресс безопасно сброшен по полям',
+      pbad.d['xp'] == 0 and pbad.d['clicks'] == 0 and
+      pbad.d['_click_xp_win'] == [] and pbad.d['_focus_done'] is False)
+
+import app as app_module
+import json
+import tempfile
+old_path = app_module.SETTINGS_PATH
+try:
+    with tempfile.TemporaryDirectory() as td:
+        app_module.SETTINGS_PATH = os.path.join(td, 'settings.json')
+        win.save_settings()
+        with open(app_module.SETTINGS_PATH, encoding='utf-8') as f:
+            saved = json.load(f)
+        check('атомарное сохранение создаёт читаемый JSON',
+              isinstance(saved.get('progress'), dict))
+        check('после сохранения не остаётся временный файл',
+              not os.path.exists(app_module.SETTINGS_PATH + '.tmp'))
+finally:
+    app_module.SETTINGS_PATH = old_path
+
+# --- автозагрузка (21.12): реестр Run с ТЕСТОВЫМ именем значения ---
+_TEST_AS = 'ZverushkaTest'
+try:
+    app_module.autostart_set(True, _TEST_AS)
+    check('автозагрузка: запись появляется',
+          app_module.autostart_enabled(_TEST_AS))
+    app_module.autostart_set(False, _TEST_AS)
+    check('автозагрузка: запись удаляется',
+          not app_module.autostart_enabled(_TEST_AS))
+    cmd = app_module._autostart_command()
+    check('автозагрузка: команда непустая и ведёт на существующий файл',
+          bool(cmd) and os.path.exists(
+              cmd.strip('"').split('" "')[0].strip('"')))
+    check('автозагрузка: настройка по умолчанию включена',
+          app_module.DEFAULTS.get('autostart') is True)
+finally:
+    app_module.autostart_set(False, _TEST_AS)   # подчистить за собой
 
 win.close()
 

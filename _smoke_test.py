@@ -85,5 +85,28 @@ for i in range(6):
     win._on_tick()
 shot('jump')
 
+win.brain.do('sit', 99.0, force=True)
+win.brain.set_face('normal', 5.0, force=True)
+win.pet.particles = []
+win.pet.body_frame = 0.0
+win.pet.blink_total = win.pet.blink_left = 0.20
+win.pet.blink_left = 0.12
+shot('blink')
+
+for action, pose, name in (
+        ('hang', 'bottom', 'hang_bottom'),
+        ('hang', 'side', 'hang_side'),
+        ('climb', 'side', 'climb'),
+        ('lounge', 'top', 'lounge'),
+        ('eat', 'top', 'eat')):
+    win.pet.adventure_pose = pose
+    if pose == 'bottom':
+        win.pet.pos.setY(400.0)
+    win.pet.particles = []
+    win.pet.blink_left = 0.0
+    win.brain.do(action, 99.0, force=True)
+    win.pet.body_frame = 1.0
+    shot(name)
+
 print('OK — shots in', OUT)
 app.quit()

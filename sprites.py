@@ -166,6 +166,21 @@ def clear_caches():
 # чтобы фигурка выглядела ОДИНАКОВОГО размера во всех позах: у лежачих
 # и «столбиковых» поз контент вытянут иначе, и равная высота контента
 # делает их визуально крупнее/меньше остальных. Кадры вне таблицы — 1.0.
+def base_pose_name(pet, name):
+    """Исходная поза производного кадра — для общей поправки размера."""
+    if name.endswith(('_blink', '_half')):
+        name = name.rsplit('_', 1)[0]
+    if name.startswith(('adv_hang_side_', 'adv_hang_bottom_', 'adv_climb_')):
+        return 'react_02'
+    if name.startswith('adv_lounge_'):
+        return 'sleep_0'
+    if name in ('adv_eat_1', 'adv_eat_2'):
+        return 'react_06' if pet == 'terrier' else 'react_08'
+    if name.startswith('adv_eat_'):
+        return 'react_00'
+    return name
+
+
 POSE_SCALE = {
     'hamster': {
         'react_18': 0.52,   # расплющенный (широкий и низкий) — испуг
@@ -198,7 +213,16 @@ def _pix(pet, name):
     key = (pet, name)
     im = _PX_CACHE.get(key)
     if im is None:
-        im = QPixmap(os.path.join(pet_dir(pet), name + '.png'))
+        path = os.path.join(pet_dir(pet), name + '.png')
+        try:
+            if os.path.getsize(path) > 32 * 1024 * 1024:
+                im = QPixmap()
+            else:
+                im = QPixmap(path)
+                if im.width() * im.height() > 40_000_000:
+                    im = QPixmap()
+        except OSError:
+            im = QPixmap()
         _PX_CACHE[key] = im
     return im
 
@@ -303,6 +327,12 @@ class PetSprites:
         self.SIT = ['sit_%d' % i for i in range(self.sit_n)]
         self.SLEEP = ['sleep_%d' % i for i in range(self.sleep_n)]
         self.REACT_ALL = reacts
+        self.ADVENTURE_ALL = sorted(
+            f[:-4] for f in have
+            if f.startswith('adv_') and f.endswith('.png'))
+        self.BLINK_ALL = sorted(
+            f[:-4] for f in have
+            if f.endswith(('_blink.png', '_half.png')))
         # Цикл шага: крайние кадры исходной ленты — «развороты» (вид со
         # спины), поэтому для ходьбы/бега берём середину ленты — кадры
         # одного ракурса 3/4, движение выглядит цельным, без скольжения.
@@ -364,10 +394,21 @@ class PetSprites:
         # падение на опору после переноса: воздушный кадр (или прыжок)
         self.FALL = ['react_19'] if self.has('react_19') \
             else list(self.REACT['jump'])
+        self.ADVENTURE = {
+            'hang_side': pick1([['adv_hang_side_%d' % i for i in range(3)],
+                                self.REACT['grabbed']]),
+            'hang_bottom': pick1([['adv_hang_bottom_%d' % i for i in range(3)],
+                                  self.REACT['grabbed']]),
+            'climb': pick1([['adv_climb_%d' % i for i in range(4)],
+                            self.REACT['grabbed']]),
+            'lounge': pick1([['adv_lounge_0', 'adv_lounge_1'], self.SLEEP]),
+            'eat': pick1([['adv_eat_%d' % i for i in range(4)], self.SIT]),
+        }
         self.PART = {
             'heart_s': 'part_heart_s', 'heart_b': 'part_heart_b',
             'zzz': 'part_zzz', 'smoke': 'part_smoke', 'dust': 'part_dust',
             'cloud': 'part_cloud', 'star': 'part_star',
+            'cookie': 'part_cookie', 'sweat': 'part_sweat',
         }
         self._apply_overrides()
 
