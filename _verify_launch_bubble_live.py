@@ -128,9 +128,11 @@ class LaunchBubbleLiveCheck:
         box = QRect(top_left.x() - 35, top_left.y() - 35,
                     bubble.width() + 70, height + 35)
         image = image.copy(box.intersected(screen.geometry()))
-        path = os.path.join(app_module.HERE, '_test_shots',
-                            'launch_bubble_live.png')
-        image.save(path)
+        directory = os.path.join(app_module.HERE, '_test_shots')
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, 'launch_bubble_live.png')
+        if not image.save(path):
+            raise RuntimeError('Не удалось сохранить живой снимок: ' + path)
         print('shot ' + path, flush=True)
 
     def launch_from_bubble(self):

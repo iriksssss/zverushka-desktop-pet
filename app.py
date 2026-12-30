@@ -12,7 +12,11 @@ import math
 import winreg
 from ctypes import wintypes
 
-sys.path.insert(0, r'C:\pylib')
+# В исходниках зависимости разработчика лежат в C:\pylib. В frozen-сборке
+# используем только упакованные модули: внешний Python не нужен и не должен
+# незаметно подменять библиотеки standalone-версии на компьютере разработчика.
+if not getattr(sys, 'frozen', False):
+    sys.path.insert(0, r'C:\pylib')
 
 from PySide6.QtCore import QPointF, QTimer, Qt, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QCursor, QIcon, QPainter,
@@ -489,7 +493,7 @@ class PetWindow(QWidget):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
-        self.timer.start(30)  # ~33 fps — плавнее
+        self.timer.start(16)  # ~60 fps для непрерывной процедурной анимации
         self._last_t = None
 
         # автозагрузка: реестр приводим к настройке (по умолчанию ВКЛ —
@@ -703,6 +707,18 @@ class PetWindow(QWidget):
         self.brain.landed()
         self.update()
 
+    def _support_covered(self):
+        """Переднее окно действительно закрывает фигурку на текущей опоре."""
+        foreground = self._foreground_hwnd()
+        if not foreground or int(foreground) == int(self._support or 0):
+            return False
+        rect = self._window_info(foreground)
+        if rect is None:
+            return False
+        x = self.pet.pos.x()
+        y = self.pet.pos.y() - self.pet.body_height() * 0.45
+        return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
     def _check_support(self):
         """Удерживать зверушку на окне-опоре при каждом его перемещении.
 
@@ -727,6 +743,10 @@ class PetWindow(QWidget):
         self._support_rect = rect
         self._walk_x = (rect[0], rect[2])
         self.floor_y = rect[1]
+        if self._support_covered():
+            self._clear_support()
+            self.floor_y = float(self._taskbar_top())
+            self._begin_fall()
 
     # ---------- самостоятельное приключение на рамке окна ----------
     def _adventure_windows(self):
@@ -1428,8 +1448,9 @@ class PetWindow(QWidget):
             and not self.pet.blink_active() \
             and not self.pet.bubble_active() and not self.game_active() \
             and not self._treats and not self._bubbles and not self._pops
-        if idle and self._tick_n % 5 != 0 and self._last_face == self.brain.face:
-            return  # в покое редкая перерисовка
+        if (idle and self.pet.visual_mode != 'procedural'
+                and self._tick_n % 5 != 0 and self._last_face == self.brain.face):
+            return  # старые статичные PNG в покое не требуют частой перерисовки
         self._last_face = self.brain.face
         self.update()
 
@@ -1502,7 +1523,11 @@ class PetWindow(QWidget):
         launch_over = self._launch_bubble.isVisible() and \
             self._launch_bubble.geometry().contains(
                 self.mapFromGlobal(p.toPoint()))
-        over = self.pet.contains(p) or self._game_zone_contains(p) or launch_over
+        # Во время переноса окно обязано получать release даже если курсор
+        # вышел за hit-test или за экранную границу. Иначе WS_EX_TRANSPARENT
+        # проглатывает отпускание и dragging навсегда остаётся включённым.
+        over = self.dragging or self.pet.contains(p) or \
+            self._game_zone_contains(p) or launch_over
         ct = not over
         if ct == self._click_through:
             return
@@ -1629,6 +1654,10 @@ class PetWindow(QWidget):
                 self.drag_off = (p.x() - int(self.pet.pos.x()),
                                  p.y() - int(self.pet.pos.y()))
                 self.brain.grabbed()
+                # Удерживаем мышь до release, включая курсор за пределами
+                # фигурки. Без этого отпускание могло уйти другому окну.
+                self.grabMouse()
+                self._update_click_through()
                 e.accept()
 
     def mouseDoubleClickEvent(self, e):
@@ -1648,6 +1677,8 @@ class PetWindow(QWidget):
             self._suppress_dbl_release = False
             return
         self.dragging = False
+        self.releaseMouse()
+        self._update_click_through()
         if self._drag_moved > 12:
             # ПОСАДКА: зверушка ВСЕГДА падает вниз. Если под ногами
             # (строго ниже точки отпускания) есть верхняя кромка окна —
@@ -1798,6 +1829,8 @@ class PetWindow(QWidget):
 
     def closeEvent(self, e):
         self.save_settings()
+        if self.pet.visual_backend is not None:
+            self.pet.visual_backend.dispose()
         super().closeEvent(e)
 
 

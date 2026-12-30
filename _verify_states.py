@@ -338,10 +338,10 @@ p.blink_in = 0.01
 p.tick(0.02, 500, 0, 1000)
 check('моргание начинается по таймеру', p.blink_active())
 check('первая фаза — полуприкрытые глаза',
-      p._pick_sheet()[0][0].endswith('_half'), p._pick_sheet()[0][0])
+      p._visual_state().blink_suffix == 'half', p._visual_state().blink_suffix)
 p.tick(0.08, 500, 0, 1000)
 check('средняя фаза — закрытые глаза',
-      p._pick_sheet()[0][0].endswith('_blink'), p._pick_sheet()[0][0])
+      p._visual_state().blink_suffix == 'blink', p._visual_state().blink_suffix)
 for _ in range(20):
     p.tick(0.02, 500, 0, 1000)
 check('моргание закончилось и переотложилось',
@@ -349,7 +349,8 @@ check('моргание закончилось и переотложилось',
 b.do(A_SLEEP, 100.0, force=True)
 p.blink_in = 0.01
 p.tick(0.02, 500, 0, 1000)
-check('во сне моргание не запускается', not p.blink_active())
+check('во сне общий таймер работает без смены закрытого PNG',
+      p.blink_active() and p._visual_state().blink_suffix == 'half')
 b.do(A_SIT, 100.0, force=True)
 b.tempo = 0.0
 p.blink_in = 0.01

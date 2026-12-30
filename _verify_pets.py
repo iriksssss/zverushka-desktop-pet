@@ -7,6 +7,7 @@
    низ контента на базовой линии (как у хомяка);
 5) Pet полного цикла _pick_sheet не падает ни в одном состоянии.
 """
+import json
 import os
 import sys
 
@@ -119,15 +120,19 @@ for pet in ('hamster', 'terrier', 'cat'):
             img, cx, pad = get_aligned(pet, name, H)
             check(f'{pet}: {name} непустой и выровнен',
                   img.height() == H and img.width() > 10 and pad == 0)
-    for suffix in ('_half', '_blink'):
-        check(f'{pet}: моргание react_00{suffix}', S.has('react_00' + suffix))
-    native = 'sit_1' if pet == 'hamster' else 'react_08'
-    with open(os.path.join('assets', 'sprites', pet, 'react_00_blink.png'), 'rb') as f:
-        blink_bytes = f.read()
-    with open(os.path.join('assets', 'sprites', pet, native + '.png'), 'rb') as f:
-        native_bytes = f.read()
-    check(f'{pet}: моргание использует нативный кадр без искажений',
-          blink_bytes == native_bytes)
+    with open(os.path.join('assets', 'sprites', pet, 'eyelids.json'),
+              encoding='utf-8') as stream:
+        eyelids = json.load(stream)['frames']
+    check(f'{pet}: локальная карта век react_00', bool(eyelids.get('react_00')))
+    base = get_aligned(pet, 'react_00', H)[0]
+    half = get_aligned(pet, 'react_00', H, blink='half')[0]
+    closed = get_aligned(pet, 'react_00', H, blink='blink')[0]
+    check(f'{pet}: веки меняют только производное изображение',
+          base != half and base != closed and half != closed)
+    sleep_base = get_aligned(pet, 'sleep_0', H)[0]
+    sleep_blink = get_aligned(pet, 'sleep_0', H, blink='blink')[0]
+    check(f'{pet}: закрытый во сне PNG не перерисовывается',
+          sleep_base == sleep_blink)
     check(f'{pet}: спрайт лакомства', S.has(S.PART['cookie']))
     check(f'{pet}: спрайт усилия', S.has(S.PART['sweat']))
     b = Brain()

@@ -10,8 +10,10 @@ import json
 import os
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QTransform, QImage, QPixmap
+from PySide6.QtCore import Qt, QRectF
+from PySide6.QtGui import (
+    QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform,
+)
 
 try:
     import numpy as _np
@@ -56,6 +58,7 @@ def pet_display_name(pet):
 _PX_CACHE = {}
 _FRAME_CACHE = {}
 _BBOX_CACHE = {}   # (pet, name) -> (x0, y0, x1, y1) НЕпрозрачного контента
+_EYELID_CACHE = {}  # pet -> {name: нормализованные рамки открытых глаз}
 
 
 def _content_bbox(pet, name):
@@ -158,6 +161,7 @@ def clear_caches():
     _PX_CACHE.clear()
     _FRAME_CACHE.clear()
     _BBOX_CACHE.clear()
+    _EYELID_CACHE.clear()
 
 
 # Ручные поправки масштаба кадров для питомцев с разнородными
@@ -250,7 +254,151 @@ def get(pet, name, h, flip=False):
     return _scaled(pet, name, int(h), bool(flip))
 
 
-def get_aligned(pet, name, content_h, flip=False):
+def get_bitten_cookie(pet, name, height, bite_stage=0, direction=1):
+    """Печенька постоянного размера с накапливающимися прозрачными укусами."""
+    stage = max(0, min(5, int(bite_stage)))
+    height = max(1, int(height))
+    direction = -1 if direction < 0 else 1
+    key = (pet, name, height, direction, 'bites', stage)
+    hit = _FRAME_CACHE.get(key)
+    if hit is not None:
+        return hit
+    image = _scaled(pet, name, height, False).copy()
+    if stage:
+        bites = (
+            (0.98, 0.20, 0.24),
+            (1.00, 0.76, 0.27),
+            (0.79, 0.48, 0.29),
+            (0.50, 0.16, 0.25),
+            (0.45, 0.78, 0.29),
+        )
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setCompositionMode(
+            QPainter.CompositionMode.CompositionMode_DestinationOut)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 255))
+        for x, y, radius in bites[:stage]:
+            if direction < 0:
+                x = 1.0 - x
+            r = radius * image.width()
+            painter.drawEllipse(QRectF(x * image.width() - r,
+                                       y * image.height() - r, 2 * r, 2 * r))
+        painter.end()
+    _FRAME_CACHE[key] = image
+    return image
+
+
+def _eyelid_frames(pet, name):
+    """Локальные рамки глаз в координатах обрезанного исходного PNG."""
+    frames = _EYELID_CACHE.get(pet)
+    if frames is None:
+        frames = {}
+        path = os.path.join(pet_dir(pet), 'eyelids.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as stream:
+                data = json.load(stream)
+            if data.get('version') == 1:
+                frames = data.get('frames', {})
+        except (OSError, ValueError, AttributeError):
+            frames = {}
+        _EYELID_CACHE[pet] = frames
+    return frames.get(name, ())
+
+
+def _fur_color(image, rect, pet):
+    """Цвет шерсти рядом с глазом, без бликов и розовых щёк."""
+    points = (
+        (rect.center().x(), rect.top() - rect.height() * 0.28),
+        (rect.left() - rect.width() * 0.18, rect.center().y()),
+        (rect.right() + rect.width() * 0.18, rect.center().y()),
+        (rect.center().x(), rect.top() - rect.height() * 0.50),
+    )
+    colors = []
+    for x, y in points:
+        ix, iy = int(x), int(y)
+        if not (0 <= ix < image.width() and 0 <= iy < image.height()):
+            continue
+        color = image.pixelColor(ix, iy)
+        if color.alpha() < 180:
+            continue
+        r, g, b = color.red(), color.green(), color.blue()
+        if min(r, g, b) > 205:
+            continue
+        if pet == 'hamster':
+            if not (r > 135 and 70 < g < 205 and b < 145):
+                continue
+        elif r > g * 1.35 and r > b * 1.12:
+            continue
+        colors.append((r, g, b))
+    if not colors:
+        return QColor(233, 153, 76) if pet == 'hamster' else QColor(82, 65, 61)
+    return QColor(*(sum(color[i] for color in colors) // len(colors)
+                    for i in range(3)))
+
+
+def _apply_eyelids(crop, eyes, blink, pet):
+    """Закрыть только глаза, не подменяя позу всего тела другим PNG."""
+    image = crop.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    for cx, cy, width, height in eyes:
+        rect = QRectF((cx - width / 2.0) * image.width(),
+                      (cy - height / 2.0) * image.height(),
+                      width * image.width(), height * image.height())
+        if rect.isEmpty():
+            continue
+        if pet == 'terrier':
+            # На чёрной шерсти сплошная «заплатка» заметнее самого моргания.
+            # Гасим только светлые блики и добавляем тонкое веко поверх
+            # нетронутого исходного контура глаза.
+            baseline = rect.top() + rect.height() * (0.50 if blink == 'half' else 0.53)
+            painter.save()
+            painter.setPen(QPen(QColor(31, 29, 30), 1.0))
+            for y in range(max(0, int(rect.top())), min(image.height(), int(rect.bottom() + 1))):
+                for x in range(max(0, int(rect.left())), min(image.width(), int(rect.right() + 1))):
+                    color = image.pixelColor(x, y)
+                    if (color.alpha() > 180 and min(color.red(), color.green(), color.blue()) > 150
+                            and (blink == 'blink' or y <= baseline)):
+                        painter.drawPoint(x, y)
+            line = QPainterPath()
+            line.moveTo(rect.left() + rect.width() * 0.18, baseline)
+            line.cubicTo(rect.left() + rect.width() * 0.34,
+                         baseline + rect.height() * 0.08,
+                         rect.left() + rect.width() * 0.66,
+                         baseline + rect.height() * 0.08,
+                         rect.right() - rect.width() * 0.18, baseline)
+            pen = QPen(QColor(91, 83, 87), max(1.0, rect.height() * 0.045))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.strokePath(line, pen)
+            painter.restore()
+            continue
+        fur = _fur_color(image, rect, pet)
+        eye_shape = QPainterPath()
+        eye_shape.addRoundedRect(rect, rect.width() * 0.45,
+                                 rect.height() * 0.45)
+        painter.save()
+        painter.setClipPath(eye_shape)
+        close_amount = 0.56 if blink == 'half' else 1.0
+        painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(),
+                                rect.height() * close_amount), fur)
+        line = QPainterPath()
+        baseline = rect.top() + rect.height() * (0.50 if blink == 'half' else 0.53)
+        line.moveTo(rect.left() + rect.width() * 0.08, baseline)
+        line.cubicTo(rect.left() + rect.width() * 0.30,
+                     baseline + rect.height() * 0.12,
+                     rect.left() + rect.width() * 0.70,
+                     baseline + rect.height() * 0.12,
+                     rect.right() - rect.width() * 0.08, baseline)
+        pen = QPen(QColor(43, 29, 29), max(1.0, rect.height() * 0.065))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.strokePath(line, pen)
+        painter.restore()
+    painter.end()
+    return image
+
+
+def get_aligned(pet, name, content_h, flip=False, blink=''):
     """Спрайт, обрезанный до контента и отмасштабированный ровно до
     высоты content_h.
 
@@ -263,7 +411,8 @@ def get_aligned(pet, name, content_h, flip=False):
     Это убирает «пульсацию» размера: у кадров одной ленты поля прозрачности
     разные, и масштаб «по высоте файла» давал разную высоту фигурки.
     """
-    key = (pet, name, int(content_h), bool(flip), 'aligned')
+    blink = blink if blink in ('half', 'blink') else ''
+    key = (pet, name, int(content_h), bool(flip), 'aligned', blink)
     hit = _FRAME_CACHE.get(key)
     if hit is not None:
         return hit
@@ -275,6 +424,9 @@ def get_aligned(pet, name, content_h, flip=False):
         return _FRAME_CACHE[key]
     x0, y0, x1, y1 = _content_bbox(pet, name)
     crop = src.copy(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    eyes = _eyelid_frames(pet, name) if blink else ()
+    if eyes:
+        crop = _apply_eyelids(crop, eyes, blink, pet)
     if flip:
         tr = QTransform()
         tr.scale(-1, 1)
@@ -282,7 +434,9 @@ def get_aligned(pet, name, content_h, flip=False):
     # высоту задаём жёстко (ширина — по пропорции): огромная рамка по X
     content_h = max(1, int(content_h))
     img = crop.scaled(100000, content_h, Qt.AspectRatioMode.KeepAspectRatio,
-                      Qt.TransformationMode.SmoothTransformation).toImage()
+                      Qt.TransformationMode.SmoothTransformation)
+    if isinstance(img, QPixmap):
+        img = img.toImage()
     res = (img, img.width() / 2.0, 0)
     _FRAME_CACHE[key] = res
     return res

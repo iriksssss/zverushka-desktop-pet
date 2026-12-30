@@ -5,7 +5,8 @@ import random
 
 from PySide6.QtCore import QPointF, QRectF
 
-from sprites import POSE_SCALE, base_pose_name, _content_bbox, get, get_aligned
+from rendering import VisualState, create_backend
+from sprites import _content_bbox, get, get_bitten_cookie
 
 # Размер фигурки: рендер — ПО КОНТЕНТУ (get_aligned): высота не «плывёт»
 # от кадра к кадру из-за разных прозрачных полей в файлах, низ контента —
@@ -38,10 +39,17 @@ class Pet:
     def __init__(self, brain):
         self.brain = brain
         self.rng = random.Random()
-        self.sprites = None           # PetSprites — задаётся из app.py
+        self._sprites = None          # PetSprites — задаётся из app.py
+        self.visual_mode = 'procedural'  # исходные PNG + пружинная сетка; PNG — fallback
+        self.visual_backend = None
         self.pos = QPointF(0, 0)      # центр низа зверушки (на «полу»)
+        self._last_tick_position = None
+        self._frame_dt = 1.0 / 60.0
+        self._frame_distance = 0.0
+        self._frame_speed = 0.0
         self.base_h = 120.0             # базовая высота (scale в настройках)
         self.body_frame = 0.0
+        self._hit_size = None            # реальные width/height последнего BodyFrame
         self.blink_in = self.rng.uniform(2.0, 6.0)
         self.blink_left = 0.0
         self.blink_total = 0.0
@@ -58,6 +66,35 @@ class Pet:
         self.bubble_dur = 5.0
         self._edge_pad = {}             # (pet, base_h) -> отступ от края
 
+    @property
+    def sprites(self):
+        return self._sprites
+
+    @sprites.setter
+    def sprites(self, value):
+        """Сохранить прежнее назначение PetSprites и освобождать старый backend."""
+        previous = self.visual_backend
+        self._sprites = value
+        self.visual_backend = (create_backend(value.pet, self.visual_mode, value)
+                               if value is not None else None)
+        self._edge_pad.clear()
+        if previous is not None and previous is not self.visual_backend:
+            previous.dispose()
+
+    def set_visual_mode(self, mode):
+        """Переключить backend на лету, не меняя Brain, pos или прогресс."""
+        if mode not in ('sprites', 'procedural'):
+            raise ValueError('Неизвестный визуальный режим: %s' % mode)
+        self.visual_mode = mode
+        if self.sprites is not None:
+            previous = self.visual_backend
+            self.visual_backend = create_backend(mode=mode, pet=self.sprites.pet,
+                                                 sprites=self.sprites)
+            self._edge_pad.clear()
+            if previous is not None:
+                previous.dispose()
+        return self.visual_backend
+
     # ---------- размеры ----------
     def body_height(self):
         """Базовая высота тела. РЕНДЕР конкретного кадра дополнительно
@@ -66,12 +103,10 @@ class Pet:
         return self.base_h
 
     def _pose_scale(self, name):
-        """Масштаб конкретного кадра из таблицы POSE_SCALE (подобран
-        визуально по _pose_grid.py). Кадры вне таблицы — 1.0."""
-        if self.sprites is None:
+        """Совместимая обёртка для старых проверок и _pose_grid.py."""
+        if self.visual_backend is None:
             return 1.0
-        scales = POSE_SCALE.get(self.sprites.pet, {})
-        return scales.get(base_pose_name(self.sprites.pet, name), 1.0)
+        return self.visual_backend.pose_scale(name)
 
     def top_clearance(self):
         """Максимальная высота рендера среди всех кадров: на столько
@@ -79,6 +114,9 @@ class Pet:
         чтобы позы не обрезались верхним краем экрана)."""
         if self.sprites is None:
             return self.base_h
+        if self.visual_mode == 'procedural':
+            bounds = self.visual_backend.maximum_bounds(self.sprites.pet, self.base_h)
+            return max(self.base_h, -bounds.top())
         key = (self.sprites.pet, int(self.base_h), 'top')
         val = self._edge_pad.get(key)
         if val is None:
@@ -97,6 +135,9 @@ class Pet:
         (лёжа, испуг) наполовину уходят за край экрана и обрезаются."""
         if self.sprites is None:
             return 16.0
+        if self.visual_mode == 'procedural':
+            bounds = self.visual_backend.maximum_bounds(self.sprites.pet, self.base_h)
+            return max(16.0, abs(bounds.left()), abs(bounds.right()))
         key = (self.sprites.pet, int(self.base_h))
         pad = self._edge_pad.get(key)
         if pad is None:
@@ -113,20 +154,35 @@ class Pet:
         return pad
 
     def footprint(self):
-        """Прямоугольник-тело вокруг позиции (для хит-теста)."""
+        """Габариты последней реально отрисованной позы для простого захвата."""
         h = self.body_height()
-        w = h * 0.85
-        h2 = h * 0.95
-        top = self.pos.y() if self.adventure_pose == 'bottom' \
-            else self.pos.y() - h2
-        return QRectF(self.pos.x() - w / 2, top, w, h2)
+        if self._hit_size is None:
+            w, h = h * 0.85, h
+        else:
+            w, h = self._hit_size
+        top = self.pos.y() if self.adventure_pose == 'bottom' else self.pos.y() - h
+        return QRectF(self.pos.x() - w / 2.0, top, w, h)
 
-    def contains(self, p, margin=12.0):
+    def contains(self, p, margin=None):
+        if margin is None:
+            margin = max(16.0, self.base_h * 0.12)
         return self.footprint().adjusted(-margin, -margin, margin, margin).contains(p)
 
     # ---------- обновление ----------
     def tick(self, dt, ground_y, screen_left, screen_right, margin=16.0):
         b = self.brain
+        # move() вызывается до tick(), а игровые/оконные перемещения после
+        # предыдущего tick(): так измеряется фактический путь за весь кадр.
+        current_position = QPointF(self.pos)
+        if self._last_tick_position is None:
+            dx = dy = 0.0
+        else:
+            dx = current_position.x() - self._last_tick_position.x()
+            dy = current_position.y() - self._last_tick_position.y()
+        self._frame_dt = max(0.0, float(dt))
+        self._frame_distance = math.hypot(dx, dy)
+        self._frame_speed = abs(dx) / dt if dt > 0 else 0.0
+        self._last_tick_position = current_position
         dts = dt * b.tempo
         if dts <= 0:
             return
@@ -170,12 +226,8 @@ class Pet:
                               life=1.0, size=self.base_h * 0.14)
 
     def _tick_blink(self, dt):
-        eligible = self.brain.action in ('walk', 'run', 'sit') and \
-            self.brain.face not in ('sleepy', 'content')
-        if not eligible:
-            self.blink_left = 0.0
-            self.blink_double = False
-            return
+        # Таймер работает во всех действиях. Для поз с уже закрытыми глазами
+        # карта век пуста, поэтому дополнительная отрисовка не меняет PNG.
         if self.blink_left > 0:
             self.blink_left = max(0.0, self.blink_left - dt)
             if self.blink_left == 0:
@@ -200,6 +252,11 @@ class Pet:
         self.blink_in = self.rng.uniform(2.0, 6.0)
         self.adventure_pose = None
         self.eat_progress = None
+        self._last_tick_position = QPointF(self.pos)
+        self._frame_distance = 0.0
+        self._frame_speed = 0.0
+        if self.visual_backend is not None:
+            self.visual_backend.reset(self.sprites.pet)
 
     def _anim_speed(self):
         a = self.brain.action
@@ -259,77 +316,33 @@ class Pet:
                               vx=6 * self.brain.direction, vy=-20, life=0.9, size=h * 0.15)
 
     # ---------- отрисовка ----------
-    def _pick_sheet(self):
-        sheet, idx = self._pick_base_sheet()
+    def _visual_state(self):
+        """Снять неизменяемый снимок состояния для визуального backend."""
+        blink_suffix = ''
         if self.blink_active():
-            name = sheet[idx]
             age = self.blink_total - self.blink_left
-            suffix = '_half' if age < 0.05 or self.blink_left < 0.05 else '_blink'
-            variant = name + suffix
-            if self.sprites.has(variant):
-                return [variant], 0
-        return sheet, idx
+            blink_suffix = 'half' if age < 0.05 or self.blink_left < 0.05 else 'blink'
+        return VisualState(
+            pet=self.sprites.pet,
+            action=self.brain.action,
+            face=self.brain.face,
+            direction=self.brain.direction,
+            body_frame=self.body_frame,
+            base_height=self.body_height(),
+            adventure_pose=self.adventure_pose,
+            blink_suffix=blink_suffix,
+            eat_progress=self.eat_progress,
+            dt=self._frame_dt,
+            distance=self._frame_distance,
+            speed=self._frame_speed,
+            tempo=self.brain.tempo)
+
+    def _pick_sheet(self):
+        """Совместимость со старыми проверками; выбор выполняет backend."""
+        return self.visual_backend.pick_sheet(self._visual_state())
 
     def _pick_base_sheet(self):
-        """Выбор ПОЛНОГО тела (эмоция вшита в позу). Без оверлея мордочки."""
-        S = self.sprites
-        b = self.brain
-        a = b.action
-        f = b.face
-        n = int(self.body_frame)
-        if a in ('walk', 'run'):
-            # один цикл шага (S.GAIT) и для шага, и для бега — отличается
-            # только темп (stride в move) и наклон корпуса (paint)
-            sheet = S.GAIT
-            return sheet, n % len(sheet)
-        if a == 'sleep':
-            return S.SLEEP, n % len(S.SLEEP)
-        if a == 'fall':
-            # падение на опору: «воздушный» кадр (react_19), без прыжкового
-            # squash — высоту задаёт физика падения в app._tick_fall
-            return S.FALL, n % len(S.FALL)
-        if a == 'hang':
-            sheet = S.ADVENTURE['hang_bottom' if self.adventure_pose == 'bottom'
-                                else 'hang_side']
-            return sheet, n % len(sheet)
-        if a in ('climb', 'lounge'):
-            sheet = S.ADVENTURE[a]
-            return sheet, n % len(sheet)
-        if a == 'eat':
-            sheet = S.ADVENTURE['eat']
-            if self.eat_progress is None:
-                return sheet, n % len(sheet)
-            # Одна направленная последовательность вместо бесконечного
-            # чередования: взять, ДЕРЖАТЬ в лапках (фронтальные adv_eat_1/2),
-            # поднести ко рту и съесть.
-            t = max(0.0, min(1.0, self.eat_progress))
-            if t < 0.12:
-                idx = 0
-            elif t < 0.62:
-                idx = min(1, len(sheet) - 1)
-            elif t < 0.80:
-                idx = min(2, len(sheet) - 1)
-            else:
-                idx = len(sheet) - 1
-            return sheet, idx
-        if a in S.REACT:  # jump / crouch / stretch / grabbed
-            sheet = S.REACT[a]
-            return sheet, n % len(sheet)
-        if a in ('lonely', 'shy'):
-            # спец-позы тела под эмоцией (со своей мордой)
-            sheet = S.SIDE.get(f) or S.SIDE.get('lonely') or S.SIT
-            return sheet, n % len(sheet)
-        # сидение: спереди с эмоцией или сбоку с обычной мордой
-        if a == 'sit':
-            if f in S.FRONT:
-                sheet = S.FRONT[f]
-            elif f in S.SIDE:
-                sheet = S.SIDE[f]
-            else:
-                sheet = S.SIT
-                return sheet, [0, min(1, len(sheet) - 1)][n % 2]
-            return sheet, n % len(sheet)
-        return S.SIT, 0
+        return self.visual_backend.pick_base_sheet(self._visual_state())
 
     def say(self, text, dur=5.0):
         """Показать облачко с фразой над головой на dur секунд."""
@@ -341,17 +354,17 @@ class Pet:
         return bool(self.bubble_text) and self.bubble_left > 0
 
     # ---------- отрисовка ----------
-    def _cookie_pose(self, floor_line):
+    def _cookie_pose(self, floor_line, frame=None):
         """Позиция/размер/прозрачность печеньки во время одной трапезы.
 
         До 62% действия печенька лежит между передними лапками; затем
-        подносится ко рту, уменьшается и исчезает. Никакого циклического
-        появления новой печеньки на каждом кадре анимации нет.
+        подносится ко рту. Размер и непрозрачность остаются постоянными:
+        съеденные части вырезаются отдельными укусами в sprites.py.
         """
         if self.eat_progress is None:
             return None
         t = max(0.0, min(1.0, self.eat_progress))
-        if t >= 0.97:
+        if t >= 0.985:
             return None
         lift = max(0.0, min(1.0, (t - 0.62) / 0.24))
         lift = lift * lift * (3.0 - 2.0 * lift)  # smoothstep
@@ -360,19 +373,33 @@ class Pet:
         mouth_x = self.pos.x() + direction * self.base_h * 0.31
         hold_y = floor_line - self.base_h * (0.38 + 0.012 * math.sin(t * 8 * math.pi))
         mouth_y = floor_line - self.base_h * 0.68
+        if frame is not None and frame.front_paws and frame.mouth is not None:
+            # BodyFrame хранит точки в координатах изображения. Переводим их в
+            # экранные ровно тем же преобразованием, которым рисуется тело.
+            bx = self.pos.x() - frame.center_x
+            by = floor_line - frame.height - frame.pad_bottom
+            first, second = frame.front_paws
+            hold_x = bx + (first.x() + second.x()) * 0.5
+            hold_y = by + (first.y() + second.y()) * 0.5 \
+                - self.base_h * 0.012 * math.sin(t * 8 * math.pi)
+            mouth_x = bx + frame.mouth.x()
+            mouth_y = by + frame.mouth.y()
         x = hold_x + (mouth_x - hold_x) * lift
         y = hold_y + (mouth_y - hold_y) * lift
-        shrink = max(0.0, min(1.0, (t - 0.80) / 0.17))
-        size = self.base_h * (0.23 - 0.11 * shrink)
-        alpha = 1.0 - shrink
-        return x, y, size, alpha
+        return x, y, self.base_h * 0.23, 1.0
+
+    def _cookie_bite_stage(self):
+        if self.eat_progress is None:
+            return 0
+        t = max(0.0, min(1.0, self.eat_progress))
+        thresholds = (0.70, 0.77, 0.84, 0.91, 0.955)
+        return sum(t >= threshold for threshold in thresholds)
 
     def paint(self, painter):
         if self.sprites is None:
             return
         b = self.brain
         h = self.base_h
-        flip = b.direction < 0
         a = b.action
         # покачивание в такт шагу: два «приземления» за цикл из 6 кадров
         amp = {'walk': 0.016, 'run': 0.022}.get(a, 0.0)
@@ -389,24 +416,26 @@ class Pet:
         if a == 'jump':
             squash = -abs(math.sin(min(self.body_frame, math.pi))) * 0.16 * h
 
-        # Тело рисуется ОДНИМ кадром (никаких кроссфейдов — двойных
-        # изображений), отмасштабированным по КОНТЕНТУ, с поправкой
-        # из POSE_SCALE для разнородных поз (терьер/котик).
-        base_h = self.body_height()
-        sheet, idx = self._pick_sheet()
-        name = sheet[idx]
-        body_h = base_h * self._pose_scale(name)
-        img, cx_off, pad_bottom = get_aligned(self.sprites.pet, name,
-                                              int(body_h), flip)
+        # Тело рисуется ОДНИМ кадром без кроссфейдов. Текстурный backend
+        # использует тот же PNG, центр и базовую линию; меняется только сетка.
+        frame = self.visual_backend.render(self._visual_state())
+        body_h = frame.height
+        img = frame.image
+        self._hit_size = (float(img.width()), float(body_h))
+        cx_off = frame.center_x
+        pad_bottom = frame.pad_bottom
+        if not frame.legacy_motion:
+            bob = 0.0
+            squash = 0.0
         floor_line = self.pos.y() + bob + squash
-        if a == 'run':
+        if a == 'run' and frame.legacy_motion:
             # наклон корпуса вперёд на бегу (вокруг точки опоры)
             painter.save()
             painter.translate(self.pos.x(), floor_line)
             painter.rotate(6.0 * b.direction)
             painter.drawImage(int(-cx_off), int(-body_h - pad_bottom), img)
             painter.restore()
-        elif a == 'grabbed':
+        elif a == 'grabbed' and frame.legacy_motion:
             # перенос: вместо мельтешения кадрами — плавное покачивание
             # всей фигурки (как зверёк, висящий в руке): лёгкий маятник
             # от времени + отклик на движение мыши (body_frame растёт
@@ -418,7 +447,8 @@ class Pet:
             painter.rotate(sway)
             painter.drawImage(int(-cx_off), int(-body_h - pad_bottom), img)
             painter.restore()
-        elif a in ('hang', 'climb') and self.adventure_pose != 'bottom':
+        elif a in ('hang', 'climb') and self.adventure_pose != 'bottom' \
+                and frame.legacy_motion:
             scramble = a == 'climb' and self.sprites.pet in ('cat', 'terrier')
             # Кот и собака карабкаются БОКОМ: обычный цикл лап повёрнут
             # к стене, корпус покачивается от перебирания. Раньше оба
@@ -439,16 +469,14 @@ class Pet:
             by = int(floor_line - body_h - pad_bottom)
             painter.drawImage(bx, by, img)
 
-        cookie_pose = self._cookie_pose(floor_line) if a == 'eat' else None
+        cookie_pose = self._cookie_pose(floor_line, frame) if a == 'eat' else None
         if cookie_pose and self.sprites.has(self.sprites.PART['cookie']):
             cx, cy, size, alpha = cookie_pose
-            cookie = get(self.sprites.pet, self.sprites.PART['cookie'],
-                         int(size), False)
-            painter.save()
-            painter.setOpacity(alpha)
+            cookie = get_bitten_cookie(
+                self.sprites.pet, self.sprites.PART['cookie'], int(size),
+                self._cookie_bite_stage(), b.direction)
             painter.drawImage(int(cx - cookie.width() / 2),
                               int(cy - cookie.height() / 2), cookie)
-            painter.restore()
 
         # частицы (с затуханием через opacity)
         painter.save()

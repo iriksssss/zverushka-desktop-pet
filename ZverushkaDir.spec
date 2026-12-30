@@ -22,7 +22,9 @@ a = Analysis(
     [os.path.join(HERE, 'app.py')],
     pathex=[HERE, r'C:\pylib'],
     binaries=[],
-    datas=[],
+    datas=[
+        (os.path.join(HERE, 'rendering', 'shaders'), os.path.join('rendering', 'shaders')),
+    ],
     hiddenimports=['PySide6.QtMultimedia', 'numpy'],
     hookspath=[],
     hooksconfig={},

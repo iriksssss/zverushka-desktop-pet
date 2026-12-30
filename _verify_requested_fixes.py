@@ -73,6 +73,30 @@ win._check_support()
 check('развёрнутая опора отвязывает зверушку', win._support is None and
       win._support_rect is None)
 
+print('== Перекрытие и сворачивание опоры ==')
+cover = (new[0] - 80.0, new[1] - 220.0, new[2] + 80.0, new[3] + 80.0)
+win._fall = None
+win._attach_support(777, new)
+win.pet.pos = QPointF(595.0, new[1])
+foreground['hwnd'] = 888
+win._window_info = lambda hwnd: new if hwnd == 777 else cover if hwnd == 888 else None
+win._check_support()
+check('перекрытие опоры начинает падение на панель задач',
+      win._support is None and win._fall is not None and
+      win.floor_y == float(win._taskbar_top()))
+win._fall = None
+win._attach_support(777, new)
+win.pet.pos = QPointF(595.0, new[1])
+win._window_info = lambda hwnd: new if hwnd == 777 else None
+win._check_support()
+check('без перекрывающего окна фигурка остаётся на опоре',
+      win._support == 777 and win._fall is None)
+win._window_info = lambda hwnd: None
+win._check_support()
+check('сворачивание опоры также начинает падение',
+      win._support is None and win._fall is not None and
+      win.floor_y == float(win._taskbar_top()))
+
 print('== Только активное окно: прыжок и посадка ==')
 front_rect = (300.0, top, 900.0, top + 400.0)
 back_rect = (250.0, top + 220.0, 850.0, top + 620.0)
@@ -181,6 +205,29 @@ for pet_name in available_pets():
           win._launch_bubble.question.text() == 'Запустить приложение?')
     win._close_launch_bubble()
 
+print('== Перенос: отпускание не теряется за пределами фигурки ==')
+win.pet.pos = QPointF(500, 500)
+win.dragging = False
+press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(20, 20),
+                    QPointF(500, 450), Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(20, 20),
+                      QPointF(1100, 200), Qt.MouseButton.LeftButton,
+                      Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+with patch.object(win, 'grabMouse') as grab, \
+        patch.object(win, 'releaseMouse') as ungrab:
+    win.mousePressEvent(press)
+    check('перенос явно захватывает мышь', win.dragging and grab.call_count == 1)
+    with patch('app.cursor_pos', return_value=QPointF(1100, 200)), \
+            patch.object(win.pet, 'contains', return_value=False):
+        win._click_through = True
+        win._update_click_through()
+        check('во время переноса окно не становится click-through',
+              not win._click_through)
+        win.mouseReleaseEvent(release)
+        check('отпускание вне фигурки завершает перенос',
+              not win.dragging and ungrab.call_count == 1)
+
 print('== Печенька: в лапках, ко рту, исчезает ==')
 for pet_name in available_pets():
     brain = Brain()
@@ -196,6 +243,7 @@ for pet_name in available_pets():
     lifted = pet._cookie_pose(500.0)
     pet.eat_progress = 0.90
     bitten = pet._cookie_pose(500.0)
+    bite_stage = pet._cookie_bite_stage()
     pet.eat_progress = 1.0
     gone = pet._cookie_pose(500.0)
     check('печенька сначала между лапами: ' + pet_name,
@@ -203,9 +251,9 @@ for pet_name in available_pets():
           held[3] == 1.0)
     check('печенька подносится ко рту: ' + pet_name,
           lifted is not None and lifted[1] < held[1])
-    check('печенька уменьшается и исчезает: ' + pet_name,
-          bitten is not None and bitten[2] < held[2] and
-          bitten[3] < 1.0 and gone is None)
+    check('печенька сохраняет размер, откусывается и исчезает: ' + pet_name,
+          bitten is not None and bitten[2] == held[2] and
+          bitten[3] == 1.0 and bite_stage == 3 and gone is None)
     pet.eat_progress = 0.50
     pet.body_frame = 0.0
     first = pet._pick_base_sheet()

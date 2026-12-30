@@ -13,7 +13,6 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, r'C:\pylib')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import numpy as np
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
@@ -30,12 +29,13 @@ fails = []
 def content_bbox(img):
     a = img.convertToFormat(QImage.Format.Format_Alpha8)
     w, h, bpl = a.width(), a.height(), a.bytesPerLine()
-    arr = np.frombuffer(a.constBits(), np.uint8,
-                        a.sizeInBytes()).reshape(h, bpl)[:, :w]
-    ys, xs = np.where(arr > 8)
-    if not len(xs):
+    raw = a.constBits().tobytes()[:a.sizeInBytes()]
+    points = [(x, y) for y in range(h) for x, value in
+              enumerate(raw[y * bpl:y * bpl + w]) if value > 8]
+    if not points:
         return None
-    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+    xs, ys = zip(*points)
+    return min(xs), min(ys), max(xs), max(ys)
 
 
 # --- 1+2: по каждой ленте рендерим все кадры и меряем контент ---
@@ -123,9 +123,9 @@ p = QPainter(img2)
 win.pet.paint(p)
 p.end()
 # пиксели облачка над головой: ищем отличия от кадра без облачка
-a1 = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
-a2 = np.frombuffer(img2.constBits(), np.uint8, img2.sizeInBytes())
-diff = int((a1 != a2).sum())
+a1 = img.constBits().tobytes()[:img.sizeInBytes()]
+a2 = img2.constBits().tobytes()[:img2.sizeInBytes()]
+diff = sum(first != second for first, second in zip(a1, a2))
 print('== облачко: изменённых байт кадра:', diff)
 if diff < 1000:
     fails.append('облачко не нарисовалось (мало изменений кадра)')

@@ -19,6 +19,7 @@ a = Analysis(
     datas=[
         (os.path.join(HERE, 'assets', 'sprites'), os.path.join('assets', 'sprites')),
         (os.path.join(HERE, 'assets', 'sounds'), os.path.join('assets', 'sounds')),
+        (os.path.join(HERE, 'rendering', 'shaders'), os.path.join('rendering', 'shaders')),
     ],
     hiddenimports=['PySide6.QtMultimedia', 'numpy'],
     hookspath=[],
